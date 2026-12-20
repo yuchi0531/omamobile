@@ -54,12 +54,12 @@ Hardware (from the analyses in `work/analysis/`, not from a mainline tree):
 | Piece | State |
 |---|---|
 | Boot image geometry, dttable format, packer | Done and verified off-device: `work/drafts/pack-boot.sh` + `work/analysis/boot-image.md` (header v2, dttable byte-identical to stock's `TitanSlim-mt6771.dtb` except page padding) |
-| `device.conf` | Draft here; needs `android-v2-dttable` and unsuffixed `UFS_RW` support in `bin/omamobile`, `tools/install-phone`, `tools/make-bundle`, `tools/bundle-manifest` and the on-phone updater (`installer-plan.md`) |
+| `device.conf` | **Accepted by `bin/omamobile`**: `images`, `flash` and `push` work for it (header v2 + dttable, bare `boot`). `tools/install-phone`, the bundle (`tools/make-bundle`, `tools/bundle-manifest`) and the on-phone updater still refuse it — manifest format 3 (`work/drafts/device-titanslim/installer-plan.md`) |
 | Board DTS, display, touch, keyboard, USB, storage on mainline | **Not done.** `mt6771.dtsi` exists in `build/linux`, but there is no board file and no panel/touch/keyboard driver |
 | `packages/omamobile-device-titanslim` | **Not written.** Nothing in the rootfs is board-tuned yet |
 | Kernel fragment | `kernel.config` here; it reproduces today's `build/linux/.config` MTK lines (merge check in `installer-plan.md` §8) |
 | AVB footer | Not wired; stock's rollback index and security patch unread (`installer-plan.md` §7) |
-| `INSTALL_SLOT=single` | New value; formats 1/2 of `manifest.json` have no slotless form yet |
+| `INSTALL_SLOT=single` | Deliberately not set yet: formats 1/2 of `manifest.json` have no slotless form, so it lands with format 3 |
 
 ## Before the first flash (single slot: there is no stock fallback)
 
