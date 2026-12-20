@@ -31,6 +31,16 @@
 # reading "running"), or nothing is written. --reinstall,
 # --bootloader-slots-match and --measure-other-slot have no part in it.
 #
+# A device whose descriptor says INSTALL_SLOT=single (manifest format 3; one
+# set of boot partitions, BOOT_METHOD=android-v2-dttable) is written with the
+# bare partition names: each BOOT_IMAGES entry as "fastboot flash boot ...",
+# then "fastboot flash userdata", then "fastboot reboot". No slot is read,
+# switched or named, and no bootloader-slot check runs. Its ramdisk is inside
+# images/boot.img (an Android header v2 boot image), whose initramfs must carry
+# the guard marker /etc/omamobile-ufs-rw-single; the owner's key is appended to
+# that ramdisk and the image is rewritten around it. The way back is the stock
+# boot image (device/$CODENAME/NOTES.md), not a second slot.
+#
 # One more thing changes the bootloader's slot flags, and only for a device
 # whose descriptor says BOOTLOADER_SLOT_PROBE=yes (none does yet): where the
 # bootloader reports only the current slot's version, a first install can
@@ -230,17 +240,28 @@ BOOT_UPDATE_AUTO_WRITE=${D[BOOT_UPDATE_AUTO_WRITE]-yes}
 [[ $BOOT_UPDATE_AUTO_WRITE == yes || $BOOT_UPDATE_AUTO_WRITE == no ]] ||\
   die "$conf: BOOT_UPDATE_AUTO_WRITE must be yes or no"
 [[ $mode == bundle || $CODENAME == "$device" ]] || die "$conf: CODENAME=$CODENAME, expected $device"
-# Legacy descriptors omit BOOT_METHOD; only their Android v4 path is installable.
+# Legacy descriptors omit BOOT_METHOD. Android v4 is installable; so is
+# android-v2-dttable, with INSTALL_SLOT=single (format 3) and nothing else.
 # Refuse before image preparation or any fastboot query/write.
 BOOT_METHOD=${D[BOOT_METHOD]-android-v4}
-[[ $BOOT_METHOD == android-v4 ]] || die "$conf: unsupported BOOT_METHOD=$BOOT_METHOD; install-phone supports only android-v4"
+case $BOOT_METHOD in
+  android-v4) ;;
+  android-v2-dttable)
+    [[ ${D[INSTALL_SLOT]:-b} == single ]] ||
+      die "$conf: BOOT_METHOD=android-v2-dttable needs INSTALL_SLOT=single (a phone with one set of boot partitions)" ;;
+  *) die "$conf: unsupported BOOT_METHOD=$BOOT_METHOD; install-phone supports only android-v4, and android-v2-dttable with INSTALL_SLOT=single" ;;
+esac
 # The descriptor names how ABL picks the base DTB: SOC_IDS (/soc_id, gs101
 # and gs201) or SOC_COMPATIBLE (/soc_compatible, zuma), exactly one, as
 # bin/omamobile checks. A staged descriptor names neither and is refused.
-if [[ -n ${D[SOC_IDS]:-} && -n ${D[SOC_COMPATIBLE]:-} ]]; then
-  die "$conf: SOC_IDS and SOC_COMPATIBLE are exclusive"
-elif [[ -z ${D[SOC_IDS]:-} && -z ${D[SOC_COMPATIBLE]:-} ]]; then
-  die "$conf: SOC_IDS is missing (or SOC_COMPATIBLE); this device can't be installed yet"
+# A single-slot phone's LK has no such matching: it takes the one DTB in the
+# dttable it is handed, so neither key applies.
+if [[ ${D[INSTALL_SLOT]:-b} != single ]]; then
+  if [[ -n ${D[SOC_IDS]:-} && -n ${D[SOC_COMPATIBLE]:-} ]]; then
+    die "$conf: SOC_IDS and SOC_COMPATIBLE are exclusive"
+  elif [[ -z ${D[SOC_IDS]:-} && -z ${D[SOC_COMPATIBLE]:-} ]]; then
+    die "$conf: SOC_IDS is missing (or SOC_COMPATIBLE); this device can't be installed yet"
+  fi
 fi
 # BOOTLOADER_SLOT_PROBE=yes turns on slot_probe below for this phone: the
 # round trip that reads the other slot's bootloader version. Off unless set,
@@ -266,15 +287,23 @@ case $INSTALL_SLOT in
     ACTIVE_SLOTS=${D[INSTALL_ACTIVE_SLOTS]-}
     [[ $ACTIVE_SLOTS =~ ^(a|b|a\ b|b\ a)$ ]] ||
       die "$conf: INSTALL_SLOT=active needs INSTALL_ACTIVE_SLOTS: the slots a release installs on (a, b, or a b)" ;;
-  *) die "$conf: INSTALL_SLOT is active or b, not '$INSTALL_SLOT'" ;;
+  single)
+    [[ ${D[BOOT_METHOD]:-android-v4} == android-v2-dttable ]] ||
+      die "$conf: INSTALL_SLOT=single belongs with BOOT_METHOD=android-v2-dttable (a phone with one set of boot partitions)"
+    [[ -z ${D[INSTALL_ACTIVE_SLOTS]+x} ]] || die "$conf: INSTALL_ACTIVE_SLOTS belongs with INSTALL_SLOT=active" ;;
+  *) die "$conf: INSTALL_SLOT is active, b or single, not '$INSTALL_SLOT'" ;;
 esac
 fmt=1
 [[ $INSTALL_SLOT != active ]] || fmt=2
+[[ $INSTALL_SLOT != single ]] || fmt=3
 # The slot written: B for format 1; for format 2 the phone's current slot,
-# set once the phone has been read (and read again before the first flash)
+# set once the phone has been read (and read again before the first flash);
+# format 3 (one boot partition) writes no slot's name at all
 target=b
 SLOT_PROBE=${D[BOOTLOADER_SLOT_PROBE]:-no}
 [[ $SLOT_PROBE == yes || $SLOT_PROBE == no ]] || die "$conf: BOOTLOADER_SLOT_PROBE is yes or no, not $SLOT_PROBE"
+((fmt != 3)) || [[ $SLOT_PROBE == no ]] ||
+  die "$conf: BOOTLOADER_SLOT_PROBE belongs with an A/B phone (this device has one boot partition)"
 [[ ${D[FASTBOOT_BUTTONS]:-} =~ ^[\ -~]{0,200}$ ]] || die "$conf: FASTBOOT_BUTTONS is one line of at most 200 printable characters"
 # Images record the device they were built for, as flash and push check:
 # out-int/images holds whichever device was built last.
@@ -293,15 +322,31 @@ BOOT_IMAGES=${D[BOOT_IMAGES]:-} UFS_RW=${D[UFS_RW]:-}
 # names anything else (vbmeta, abl, modem) is refused, in both formats,
 # before the phone is contacted
 IMAGES_ALLOWED="boot init_boot vendor_boot vendor_kernel_boot dtbo"
-UFS_RW_ALLOWED="boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata"
-for p in $UFS_RW; do
-  [[ $p == *_b || $p == userdata ]] || die "$conf: UFS_RW may hold only *_b partitions and userdata, not $p"
-  [[ " $UFS_RW_ALLOWED " == *" $p "* ]] || die "$conf: UFS_RW may hold only slot B boot images ($UFS_RW_ALLOWED), not $p"
-done
+# How <image> is written to, and how it is spelled on the storage guard's
+# allowlist: slot B's or the running slot's on an A/B phone, the bare name on
+# a phone with one of each partition (format 3).
+part_name() { if ((fmt == 3)); then printf '%s' "$1"; else printf '%s_%s' "$1" "$target"; fi; }
+allow_name() { if ((fmt == 3)); then printf '%s' "$1"; else printf '%s_b' "$1"; fi; }
+if ((fmt == 3)); then
+  UFS_RW_ALLOWED="boot dtbo userdata"
+  for p in $UFS_RW; do
+    [[ $p != *_a && $p != *_b ]] ||
+      die "$conf: UFS_RW names $p, but this phone has one of each partition: use the bare name"
+    [[ " $UFS_RW_ALLOWED " == *" $p "* ]] ||
+      die "$conf: UFS_RW may hold only boot, dtbo and userdata on a single-slot phone, not $p"
+  done
+else
+  UFS_RW_ALLOWED="boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata"
+  for p in $UFS_RW; do
+    [[ $p == *_b || $p == userdata ]] || die "$conf: UFS_RW may hold only *_b partitions and userdata, not $p"
+    [[ " $UFS_RW_ALLOWED " == *" $p "* ]] || die "$conf: UFS_RW may hold only slot B boot images ($UFS_RW_ALLOWED), not $p"
+  done
+fi
 [[ " $UFS_RW " == *" userdata "* ]] || die "$conf: userdata is not on the storage-guard allowlist"
 for p in $BOOT_IMAGES; do
   [[ $p =~ ^[a-z_]+$ ]] || die "$conf: bad image name $p"
-  [[ " $UFS_RW " == *" ${p}_b "* ]] || die "$conf: ${p}_b is not on the storage-guard allowlist (UFS_RW)"
+  an=$(allow_name "$p")
+  [[ " $UFS_RW " == *" $an "* ]] || die "$conf: $an is not on the storage-guard allowlist (UFS_RW)"
   [[ " $IMAGES_ALLOWED " == *" $p "* ]] || die "$conf: BOOT_IMAGES may hold only $IMAGES_ALLOWED, not $p"
   [[ -f $images/$p.img ]] || die "missing $images/$p.img (bin/omamobile images)"
 done
@@ -321,6 +366,14 @@ done
 # init opens the running slot's images instead of slot B's, and its "never"
 # list, as tools/bundle-manifest writes it
 GUARD_MARKER=/etc/omamobile-ufs-rw-slot
+GUARD_MARKER_SINGLE=/etc/omamobile-ufs-rw-single
+never_single=(
+  "a slot's name (any *_a or *_b partition)"
+  bootloader radio persist efs modem devinfo vbmeta
+  "fastboot -w" "fastboot --slot" "fastboot --set-active" "fastboot flashing"
+  "fastboot erase" "fastboot format" "fastboot oem"
+)
+NEVER_SINGLE=$(IFS='|'; printf '%s' "${never_single[*]}")
 never_active=(
   "the slot the phone does not run from (any *_<other> partition)"
   "an unsuffixed partition name but userdata"
@@ -445,6 +498,26 @@ if fmt == 2:
     if not isinstance(never, list) or not all(isinstance(x, str) and re.fullmatch(r"[ -{}~]+", x) for x in never):
         bad("install.never is not a list of lines (printable, no |)")
     out.append("never=" + "|".join(never))
+elif fmt == 3:
+    # A phone with one boot partition (INSTALL_SLOT=single): exactly these keys,
+    # each BOOT_IMAGES entry written to its bare partition name, then userdata,
+    # then "reboot" only, and the guard marker that says the init may accept
+    # bare names at all
+    keys = {"tool", "product", "require_unlocked_bootloader", "slot", "writes", "after", "never", "storage_guard"}
+    if set(i) != keys:
+        bad("install has other keys than format 3's (%s)" % ", ".join(sorted(set(i) ^ keys)))
+    g = i["storage_guard"]
+    if not isinstance(g, dict) or set(g) != {"single", "images", "marker"}:
+        bad("install.storage_guard is not format 3's")
+    out += ["tool=" + s(i.get("tool"), r"[a-z]+", "install.tool"),
+            "slot=" + s(i.get("slot"), r"[a-z]+", "install.slot"),
+            "guard_single=" + b(g.get("single"), "install.storage_guard.single"),
+            "guard_images=" + names(g.get("images"), r"[a-z_]+", "install.storage_guard.images"),
+            "guard_marker=" + s(g.get("marker"), r"/[a-z/._-]+", "install.storage_guard.marker")]
+    never = i.get("never")
+    if not isinstance(never, list) or not all(isinstance(x, str) and re.fullmatch(r"[ -{}~]+", x) for x in never):
+        bad("install.never is not a list of lines (printable, no |)")
+    out.append("never=" + "|".join(never))
 else:
     out.append("require_matching_bootloader_slots=" + b(i.get("require_matching_bootloader_slots"), "install.require_matching_bootloader_slots"))
     out.append("allowlist=" + names(i.get("storage_guard_allowlist"), r"[a-z_]+", "install.storage_guard_allowlist"))
@@ -494,7 +567,8 @@ PY
       *=*) M[${line%%=*}]=${line#*=} ;;
     esac
   done <<<"$plan"
-  [[ ${M[format]} == 1 || ${M[format]} == 2 ]] || die "manifest.json has format ${M[format]}; this installer reads formats 1 and 2"
+  [[ ${M[format]} == 1 || ${M[format]} == 2 || ${M[format]} == 3 ]] ||
+    die "manifest.json has format ${M[format]}; this installer reads formats 1, 2 and 3"
   # The format is the descriptor's: 2 exactly when it says INSTALL_SLOT=active
   [[ ${M[format]} == "$fmt" ]] ||
     die "manifest.json has format ${M[format]}, but the descriptor says INSTALL_SLOT=$INSTALL_SLOT (format $fmt)"
@@ -503,7 +577,25 @@ PY
   [[ ${M[require_unlocked_bootloader]} == true ]] || die "manifest.json must require an unlocked bootloader"
   read -ra allow <<<"$UFS_RW"
   want_writes=()
-  if ((fmt == 1)); then
+  if ((fmt == 3)); then
+    # Format 3: one boot partition, no slot. The plan writes exactly the
+    # descriptor's boot images by their bare names, then userdata, then
+    # reboots; the guard marker is the single-slot one
+    [[ ${M[tool]} == fastboot && ${M[slot]} == single ]] ||
+      die "manifest.json's format 3 install must be fastboot on a single-slot phone"
+    [[ ${M[after]} == reboot ]] || die "manifest.json must end with reboot, nothing else (has: ${M[after]})"
+    [[ ${M[guard_single]} == true && ${M[guard_marker]} == "$GUARD_MARKER_SINGLE" ]] ||
+      die "manifest.json's storage guard is not the descriptor's (single-slot marker $GUARD_MARKER_SINGLE)"
+    [[ ${M[guard_images]} == "$BOOT_IMAGES" ]] ||
+      die "manifest.json's storage guard names '${M[guard_images]}', not this phone's boot images ($BOOT_IMAGES)"
+    [[ ${M[never]} == "$NEVER_SINGLE" ]] || die "manifest.json's list of what is never written is not format 3's"
+    for p in $BOOT_IMAGES; do
+      want_writes+=("$p images/$p.img $(stat -c %s "$here/images/$p.img") ${avb_size[$p]:--} false")
+    done
+    want_writes+=("userdata root_image - - true")
+    [[ $(printf '%s\n' "${m_writes[@]}") == "$(printf '%s\n' "${want_writes[@]}")" ]] ||
+      die "manifest.json's writes are not exactly this phone's boot images ($BOOT_IMAGES) and userdata, with their sizes"
+  elif ((fmt == 1)); then
     [[ ${M[require_matching_bootloader_slots]} == true ]] || die "manifest.json must require both bootloader slots to match"
     [[ ${M[allowlist]} == "${allow[*]}" ]] || die "manifest.json's storage-guard allowlist (${M[allowlist]}) is not the descriptor's ($UFS_RW)"
     [[ ${M[after]} == "set-active b,reboot" ]] || die "manifest.json must end with set-active b and reboot, nothing else (has: ${M[after]})"
@@ -694,8 +786,65 @@ with open(sys.argv[4], "wb") as f:
     f.write(head + ramdisk + bytes(pad(len(ramdisk)) - len(ramdisk)) + tail)
 PY
 }
+# boot_v2_ramdisk get IMG OUT, or boot_v2_ramdisk set IMG RAMDISK OUT (inline,
+# because a bundle ships this script alone). A header-v2 boot image (page
+# 2048): the kernel starts at the second page, the ramdisk after the padded
+# kernel, the dttable after the padded ramdisk, and the header's ramdisk_size
+# says how long the ramdisk is. "set" keeps every other field (kernel, dttable,
+# addresses, OS version, cmdline) and recomputes the header id, as mkbootimg
+# does (sha1 over each section and its little-endian size, the empty second
+# stage and recovery_dtbo as four zero bytes).
+boot_v2_ramdisk() {
+  python3 -I - "$@" <<'PY'
+import hashlib, struct, sys
+
+def bad(why):
+    print("%s: %s" % (sys.argv[2], why), file=sys.stderr)
+    sys.exit(1)
+
+img = open(sys.argv[2], "rb").read()
+h = struct.unpack_from("<8s10I16s512s32s1024sIQIIQ", img, 0)
+(magic, ks, ka, rs, ra, ss, sa, tags, page, hv, osv, _name, cmd, _id, _extra,
+ _rds, _rdo, hsz, dsz, dsa) = h
+if magic != b"ANDROID!" or hv != 2 or hsz != 1660:
+    bad("not an Android boot image header v2")
+if ss or _rds:
+    bad("has a second stage or a recovery dtbo")
+if page < 2048 or page & (page - 1):
+    bad("odd page size %d" % page)
+pad = lambda n: -(-n // page) * page
+off_k = page
+off_r = off_k + pad(ks)
+off_d = off_r + pad(rs)
+if off_d + dsz > len(img):
+    bad("its sections don't fit its size")
+kernel, dtb = img[off_k:off_k + ks], img[off_d:off_d + dsz]
+if sys.argv[1] == "get":
+    if rs == 0:
+        bad("its ramdisk is empty")
+    open(sys.argv[3], "wb").write(img[off_r:off_r + rs])
+    sys.exit(0)
+ramdisk = open(sys.argv[3], "rb").read()
+if not ramdisk:
+    bad("the new ramdisk is empty")
+sha = hashlib.sha1()
+for b in (kernel, ramdisk, b"", b"", dtb):
+    sha.update(b)
+    sha.update(struct.pack("<I", len(b)))
+head = struct.pack("<8s10I16s512s32s1024sIQIIQ", b"ANDROID!", len(kernel), ka,
+                   len(ramdisk), ra, 0, sa, tags, page, hv, osv, b"", cmd,
+                   sha.digest(), b"", 0, 0, 1660, len(dtb), dsa)
+out = bytes(pad(len(head))) if len(head) < page else b""
+out = head + bytes(pad(len(head)) - len(head)) + kernel + bytes(pad(len(kernel)) - len(kernel))
+out += ramdisk + bytes(pad(len(ramdisk)) - len(ramdisk)) + dtb + bytes(pad(len(dtb)) - len(dtb))
+open(sys.argv[4], "wb").write(out)
+PY
+}
 ramdisk_image=""
-if [[ " $BOOT_IMAGES " == *" vendor_kernel_boot "* ]]; then ramdisk_image=vendor_kernel_boot
+if ((fmt == 3)); then
+  # The ramdisk travels inside the only boot image this phone has
+  ramdisk_image=boot
+elif [[ " $BOOT_IMAGES " == *" vendor_kernel_boot "* ]]; then ramdisk_image=vendor_kernel_boot
 elif [[ " $BOOT_IMAGES " == *" vendor_boot "* ]]; then ramdisk_image=vendor_boot; fi
 [[ -z $ramdisk_image || -z ${avb_size[$ramdisk_image]:-} ]] ||
   die "$conf: AVB_FOOTERS names $ramdisk_image, which carries the ramdisk: the owner's key can't be added to a signed image"
@@ -758,7 +907,11 @@ fcntl.flock(lock, fcntl.LOCK_SH)
 open(os.path.join(mine, mark), "x").close()
 PY
   fi
-  vendor_ramdisk get "$images/$ramdisk_image.img" "$verify_dir/shipped.cpio.lz4" || die "can't read the ramdisk of $ramdisk_image.img"
+  if ((fmt == 3)); then
+    boot_v2_ramdisk get "$images/$ramdisk_image.img" "$verify_dir/shipped.cpio.lz4" || die "can't read the ramdisk of $ramdisk_image.img"
+  else
+    vendor_ramdisk get "$images/$ramdisk_image.img" "$verify_dir/shipped.cpio.lz4" || die "can't read the ramdisk of $ramdisk_image.img"
+  fi
   lz4 -dc "$verify_dir/shipped.cpio.lz4" > "$verify_dir/shipped.cpio" || die "lz4 couldn't decompress $ramdisk_image.img's ramdisk"
   # With --quiet, cpio -it says nothing when it lists the archive; given bytes
   # that aren't one, it prints a line for every offset it tries and then its
@@ -770,9 +923,35 @@ fi
 # that slot's images, not slot B's: the guard's marker reads "running", or
 # the first boot would leave the slot it runs from read-only and slot B
 # writable, the wrong way round
-if ((fmt == 2)); then
-  [[ -n $ramdisk_image ]] || die "$conf: INSTALL_SLOT=active needs a ramdisk image (vendor_kernel_boot or vendor_boot) whose storage guard can be checked"
-  marker=$(python3 -I - "$verify_dir/shipped.cpio" "${GUARD_MARKER#/}" <<'PY'
+if ((fmt == 2 || fmt == 3)); then
+  [[ -n $ramdisk_image ]] || die "$conf: INSTALL_SLOT=$INSTALL_SLOT needs a ramdisk image whose storage guard can be checked"
+  if ((fmt == 3)); then
+    # A single-slot phone's initramfs carries the marker that lets it accept
+    # bare names; it is empty, so its presence is the whole check
+    marker=$(python3 -I - "$verify_dir/shipped.cpio" "${GUARD_MARKER_SINGLE#/}" <<'PY'
+import sys
+data, name, found, pos = open(sys.argv[1], "rb").read(), sys.argv[2], False, 0
+# newc archives one after another, as the kernel reads them: the last copy wins
+while pos + 110 <= len(data):
+    if data[pos:pos + 6] not in (b"070701", b"070702"):
+        if data[pos:pos + 1] == b"\0":
+            pos += 1
+            continue
+        sys.exit("not a newc cpio archive")
+    size, namesize = int(data[pos + 54:pos + 62], 16), int(data[pos + 94:pos + 102], 16)
+    entry = data[pos + 110:pos + 109 + namesize].decode("utf-8", "replace")
+    dpos = (pos + 110 + namesize + 3) & ~3
+    if entry.lstrip(".").lstrip("/") == name:
+        found = True
+    pos = (dpos + size + 3) & ~3
+print("present" if found else "missing")
+PY
+    ) || die "can't read $ramdisk_image.img's ramdisk"
+    [[ $marker == present ]] ||
+      die "$ramdisk_image.img's initramfs has no storage guard for a phone without slots ($GUARD_MARKER_SINGLE); this release installs on one and needs it (bin/omamobile initramfs)"
+    note "$ramdisk_image.img's storage guard accepts the bare boot names of this phone ($GUARD_MARKER_SINGLE)"
+  else
+    marker=$(python3 -I - "$verify_dir/shipped.cpio" "${GUARD_MARKER#/}" <<'PY'
 import sys
 data, name, found, pos = open(sys.argv[1], "rb").read(), sys.argv[2], None, 0
 # newc archives one after another, as the kernel reads them: the last copy wins
@@ -791,10 +970,11 @@ while pos + 110 <= len(data):
 if found is not None:
     print(found.decode("ascii", "replace").strip())
 PY
-  ) || die "can't read $ramdisk_image.img's ramdisk"
-  [[ $marker == running ]] ||
-    die "$ramdisk_image.img's initramfs has no storage guard for the running slot ($GUARD_MARKER reading \"running\"); this release installs on the slot the phone runs from and needs one (bin/omamobile initramfs)"
-  note "$ramdisk_image.img's storage guard opens the slot the phone runs from ($GUARD_MARKER)"
+    ) || die "can't read $ramdisk_image.img's ramdisk"
+    [[ $marker == running ]] ||
+      die "$ramdisk_image.img's initramfs has no storage guard for the running slot ($GUARD_MARKER reading \"running\"); this release installs on the slot the phone runs from and needs one (bin/omamobile initramfs)"
+    note "$ramdisk_image.img's storage guard opens the slot the phone runs from ($GUARD_MARKER)"
+  fi
 fi
 if ((verify_only)); then
   say "The files check out (the phone was not contacted)"
@@ -1010,6 +1190,15 @@ var() { awk -F: -v k="$1" '$1 == k { sub(/^[^:]*:[ ]*/, ""); print; exit }' <<<"
 product=$(var product)
 [[ $product == "$CODENAME" ]] || die "the phone is '${product:-unknown}', not $CODENAME (${D[NAME]:-}): wrong descriptor or wrong phone"
 [[ $(var unlocked) == yes ]] || die "the bootloader is locked: unlock it first (this erases the phone; see CONTRIBUTING.md)"
+current_slot="" current_bl=""
+if ((fmt == 3)); then
+  # One boot partition: no slot is read, switched, or named in a write. The
+  # A/B flags are refused rather than silently ignored.
+  ((reinstall == 0)) || die "--reinstall is for an A/B phone; this device has no slots"
+  [[ -z $slots_match ]] || die "--bootloader-slots-match is for an A/B phone; this device has no slots"
+  ((measure_ok == 0)) || die "--measure-other-slot is for an A/B phone; this device has no slots"
+  note "$CODENAME, unlocked, one boot partition ($(part_name boot)); no slot is read or switched"
+else
 current_slot=$(var current-slot)
 # Slot b is refused below without --reinstall, so a phone that doesn't say
 # which slot it runs from can't be let through as if it had said slot a; and
@@ -1088,17 +1277,20 @@ if ((fmt == 1)); then
   fi
   [[ $current_slot == b ]] && note "slot b holds Omamobile (--reinstall): it will be replaced"
 fi
-# Each image must fit the partition it is written to (slot B's, or the
-# running slot's), an AVB_FOOTERS image exactly.
+fi
+# Each image must fit the partition it is written to (slot B's, the running
+# slot's, or the bare partition of a phone with no slots), an AVB_FOOTERS image
+# exactly.
 declare -A part_size=()
 for p in $BOOT_IMAGES; do
-  psize=$(sed -nE "s/^partition-size:${p}_$target:[ ]*(0x[0-9a-fA-F]{1,12})\$/\1/p" <<<"$vars" | sed -n 1p)
-  [[ -n $psize ]] || die "the phone reports no partition-size for ${p}_$target"
+  pn=$(part_name "$p")
+  psize=$(sed -nE "s/^partition-size:${pn}:[ ]*(0x[0-9a-fA-F]{1,12})\$/<\1>/p" <<<"$vars" | sed -n 1p | tr -d '<>')
+  [[ -n $psize ]] || die "the phone reports no partition-size for $pn"
   psize=$((psize)) isize=$(stat -c %s "$images/$p.img")
   part_size[$p]=$psize
-  ((isize <= psize)) || die "$p.img is $isize bytes, larger than ${p}_$target ($psize bytes)"
+  ((isize <= psize)) || die "$p.img is $isize bytes, larger than $pn ($psize bytes)"
   [[ -z ${avb_size[$p]:-} ]] || ((avb_size[$p] == psize)) \
-    || die "$conf: AVB_FOOTERS pads $p to ${avb_size[$p]} bytes, but ${p}_$target is $psize: its footer would not be at the end of the partition"
+    || die "$conf: AVB_FOOTERS pads $p to ${avb_size[$p]} bytes, but $pn is $psize: its footer would not be at the end of the partition"
 done
 
 # --- The owner's answers -----------------------------------------------------
@@ -1241,7 +1433,7 @@ cmp -s <(debugfs -R "cat /etc/omamobile/firstboot.conf" "$copy" 2>/dev/null) "$c
 cmp -s <(debugfs -R "cat /root/.ssh/authorized_keys" "$copy" 2>/dev/null) "$keys_file" || die "writing authorized_keys into the image copy failed"
 cmp -s <(debugfs -R "cat /etc/omamobile/boot-update.conf" "$copy" 2>/dev/null) "$boot_conf" || die "writing boot-update.conf into the image copy failed"
 e2fsck -fn "$copy" >/dev/null 2>&1 || die "the image copy doesn't check clean after the writes"
-note "firstboot.conf, root's authorized_keys and boot-update.conf (AUTO_WRITE=$BOOT_UPDATE_AUTO_WRITE$( ((fmt == 1)) || printf ', SLOT=%s' "$target")) written, file system checks clean"
+note "firstboot.conf, root's authorized_keys and boot-update.conf (AUTO_WRITE=$BOOT_UPDATE_AUTO_WRITE$( ((fmt == 2)) && printf ', SLOT=%s' "$target")) written, file system checks clean"
 # userdata is always flashed as an Android sparse image: one path, the one
 # the dry run prints. The sparse copy takes about the raw copy's used blocks
 # (decompressed with --sparse, so far fewer than its apparent size): check
@@ -1307,16 +1499,23 @@ fi
 # slot the phone runs from) whose slot-B name is on the allowlist (UFS_RW's
 # slot form), or userdata on the allowlist. The other slot is never one.
 flash() {
-  local part=$1 file=$2 ok=0 p
-  [[ $target == a || $target == b ]] || die "refusing to write $part: no target slot"
-  ((fmt == 2)) || [[ $target == b ]] || die "refusing to write $part: a format 1 install writes slot B only"
-  for p in $BOOT_IMAGES; do [[ $part == "${p}_$target" && " $UFS_RW " == *" ${p}_b "* ]] && ok=1; done
+  local part=$1 file=$2 ok=0 p an
+  if ((fmt != 3)); then
+    [[ $target == a || $target == b ]] || die "refusing to write $part: no target slot"
+    ((fmt == 2)) || [[ $target == b ]] || die "refusing to write $part: a format 1 install writes slot B only"
+  fi
+  for p in $BOOT_IMAGES; do
+    an=$(allow_name "$p")
+    [[ $part == "$(part_name "$p")" && " $UFS_RW " == *" $an "* ]] && ok=1
+  done
   [[ $part == userdata && " $UFS_RW " == *" userdata "* ]] && ok=1
-  ((ok)) || die "refusing to write $part: not one of slot $target's boot images or userdata on the allowlist"
+  ((ok)) || die "refusing to write $part: not one of this phone's boot images or userdata on the allowlist"
   run flash "$part" "$file"
 }
 if ((fmt == 2)); then
   failed_tail="Android on slot $target may already be partly overwritten and the phone may start no system until the install runs again whole. Don't restart the phone: fix the cause and run this again from Fastboot Mode, or put Android back with Google's factory image"
+elif ((fmt == 3)); then
+  failed_tail="Android on this phone may already be partly overwritten and it may start no system until the boot image is written again: fix the cause and run this again, or write the stock boot image back (device/$CODENAME/NOTES.md) from Fastboot Mode"
 else
   failed_tail="Slot A is untouched; fix the cause and rerun"
 fi
@@ -1337,9 +1536,9 @@ note "SSH key:   ${ssh_key:0:40}... (root and $username)"
 note "root image: $(basename "$rootfs")"
 echo
 echo "These commands, and only these, will run:"
-for p in $BOOT_IMAGES; do echo "    fastboot flash ${p}_$target ${image_file[$p]}"; done
+for p in $BOOT_IMAGES; do echo "    fastboot flash $(part_name "$p") ${image_file[$p]}"; done
 echo "    fastboot flash userdata $userdata_image"
-((fmt == 2)) || echo "    fastboot --set-active=b"
+((fmt != 1)) || echo "    fastboot --set-active=b"
 echo "    fastboot reboot"
 echo
 if ((fmt == 2)); then
@@ -1350,6 +1549,12 @@ if ((fmt == 2)); then
   echo "Android Flash Tool, or the factory image's flash-all), from a computer. If the"
   echo "install is cut off, the phone starts no system until it runs again whole."
   echo "Slot $other, the bootloader, radio, persist, efs, modem, devinfo and vbmeta are not touched."
+elif ((fmt == 3)); then
+  echo "Android on this phone is REPLACED: Omamobile is written to the only boot"
+  echo "partition the phone has, and userdata is ERASED, so Android and its data"
+  echo "are gone. There is no second slot to fall back to: if the install is cut"
+  echo "off, the stock boot image puts Android back (device/$CODENAME/NOTES.md)."
+  echo "The bootloader, radio, persist, efs, modem, devinfo and vbmeta are not touched."
 else
   echo "userdata will be ERASED: stock Android's data is lost, and stock Android on"
   echo "slot A will need a factory reset if you ever boot it again. Slot A itself,"
@@ -1374,9 +1579,15 @@ if ((fmt == 2 && !dry)); then
   [[ $(var current-slot) == "$target" ]] ||
     die "the phone's current slot changed from $target to '$(var current-slot)' since it was checked; nothing was written. Run the install again"
 fi
-for p in $BOOT_IMAGES; do flash "${p}_$target" "${image_file[$p]}"; done
+if ((fmt == 3 && !dry)); then
+  phone_listed || die "the phone (serial $serial) is no longer in fastboot mode; nothing was written"
+  read_vars
+  [[ $(var product) == "$CODENAME" ]] || die "the phone no longer reports product $CODENAME; nothing was written"
+  [[ -z $(var serialno) || $(var serialno) == "$serial" ]] || die "the phone reports another serial than $serial; nothing was written"
+fi
+for p in $BOOT_IMAGES; do flash "$(part_name "$p")" "${image_file[$p]}"; done
 flash userdata "$userdata_image"
-((fmt == 2)) || run --set-active=b
+((fmt != 1)) || run --set-active=b
 if ((fmt == 2 && !dry)); then
   # Read back (read-only): still the same slot, and its flags after the writes
   read_vars
@@ -1395,6 +1606,8 @@ if ((dry)); then
 else
   if ((fmt == 2)); then
     say "Done. The phone starts Omamobile from slot $target; the first boot sets up $username (a few minutes)."
+  elif ((fmt == 3)); then
+    say "Done. The phone boots the Omamobile boot image from its one boot partition; the first boot sets up $username (a few minutes)."
   else
     say "Done. The phone boots slot B; the first boot sets up $username (a few minutes)."
   fi

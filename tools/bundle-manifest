@@ -42,7 +42,13 @@ userdata, then "reboot" only: no set-active, no bootloader-slot requirement.
 The storage guard of such a release opens the running slot, so the ramdisk
 image (vendor_kernel_boot, else vendor_boot) must carry the guard's marker,
 /etc/omamobile-ufs-rw-slot reading "running", or nothing is written.
-Without INSTALL_SLOT=active the output is format 1, as it always was.
+A descriptor with INSTALL_SLOT=single (BOOT_METHOD=android-v2-dttable, a phone
+with one set of boot partitions) gets format 3: each BOOT_IMAGES entry is
+written to its bare partition name, then userdata, then "reboot" only. Its
+initramfs is inside images/boot.img (an Android header v2 boot image), and it
+must carry the single-slot guard marker /etc/omamobile-ufs-rw-single and the
+allowlist /etc/omamobile-ufs-rw holding exactly the descriptor's UFS_RW.
+Without INSTALL_SLOT the output is format 1, as it always was.
 
 tools/make-bundle runs this before computing SHA256SUMS, so the signed
 checksums cover manifest.json; tools/install-phone reads it back and refuses
@@ -70,6 +76,12 @@ NEVER_ACTIVE = ["the slot the phone does not run from (any *_<other> partition)"
 # The storage guard's marker (bin/omamobile initramfs packs it when the init
 # maps the packed slot-B names to the running slot)
 GUARD_MARKER = "/etc/omamobile-ufs-rw-slot"
+GUARD_MARKER_SINGLE = "/etc/omamobile-ufs-rw-single"
+# Format 3 (INSTALL_SLOT=single): a phone with one of each partition, so a
+# slot's name is what is never written
+NEVER_SINGLE = ["a slot's name (any *_a or *_b partition)", "bootloader", "radio", "persist", "efs", "modem",
+                "devinfo", "vbmeta", "fastboot -w", "fastboot --slot", "fastboot --set-active", "fastboot flashing",
+                "fastboot erase", "fastboot format", "fastboot oem"]
 IMAGES_ACTIVE = ["boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"]
 
 
@@ -101,8 +113,15 @@ def install_slot(d):
         if "INSTALL_ACTIVE_SLOTS" in d:
             die("device.conf: INSTALL_ACTIVE_SLOTS belongs with INSTALL_SLOT=active")
         return slot, []
+    if slot == "single":
+        if d.get("BOOT_METHOD", "android-v4") != "android-v2-dttable":
+            die("device.conf: INSTALL_SLOT=single belongs with BOOT_METHOD=android-v2-dttable "
+                "(a phone with one set of boot partitions)")
+        if "INSTALL_ACTIVE_SLOTS" in d:
+            die("device.conf: INSTALL_ACTIVE_SLOTS belongs with INSTALL_SLOT=active")
+        return slot, []
     if slot != "active":
-        die("device.conf: INSTALL_SLOT is active or b, not '%s'" % slot)
+        die("device.conf: INSTALL_SLOT is active, b or single, not '%s'" % slot)
     slots = d.get("INSTALL_ACTIVE_SLOTS", "")
     if not re.fullmatch(r"a|b|a b|b a", slots):
         die("device.conf: INSTALL_SLOT=active needs INSTALL_ACTIVE_SLOTS: the slots a release installs on (a, b, or a b)")
@@ -157,6 +176,60 @@ def guard_marker(bundle, boot_images):
     if marker is None or marker.decode("ascii", "replace").strip() != "running":
         die("images/%s.img's initramfs has no storage guard for the running slot (%s reading \"running\"): "
             "an INSTALL_SLOT=active release needs one (bin/omamobile initramfs)" % (ramdisk, GUARD_MARKER))
+
+
+def boot_v2_ramdisk(path):
+    """The ramdisk of an Android header-v2 boot image (page 2048)."""
+    data = open(path, "rb").read()
+    if len(data) < 1660 or data[:8] != b"ANDROID!":
+        die("%s is not an Android boot image" % path)
+    h = struct.unpack_from("<8s10I16s512s32s1024sIQIIQ", data, 0)
+    ks, rs, ss, page, hv, hsz, dsz = h[1], h[3], h[5], h[8], h[9], h[17], h[18]
+    if hv != 2 or hsz != 1660:
+        die("%s is not a header-v2 boot image" % path)
+    if ss or h[15] or h[16]:
+        die("%s has a second stage or a recovery dtbo" % path)
+    if page < 2048 or page & (page - 1):
+        die("%s has an odd page size" % path)
+    pad = lambda n: -(-n // page) * page
+    o_r = page + pad(ks)
+    o_d = o_r + pad(rs)
+    if o_d + dsz > len(data):
+        die("%s's sections don't fit its size" % path)
+    if rs == 0:
+        die("%s has an empty ramdisk" % path)
+    return data[o_r:o_r + rs]
+
+
+def guard_marker_single(bundle, boot_images, allow):
+    """The v2 boot image's initramfs must carry the single-slot guard."""
+    path = os.path.join(bundle, "images", "boot.img")
+    try:
+        img = open(path, "rb").read()
+    except OSError as e:
+        die("can't read %s (%s)" % (path, e))
+    if len(img) < 1660 or img[:8] != b"ANDROID!":
+        die("images/boot.img is not an Android boot image")
+    h = struct.unpack_from("<8s10I16s512s32s1024sIQIIQ", img, 0)
+    if h[9] != 2 or h[17] != 1660 or h[5] or h[15] or h[16]:
+        die("images/boot.img is not a plain header-v2 boot image")
+    page, ks, rs, dsz = h[8], h[1], h[3], h[18]
+    pad = lambda n: -(-n // page) * page
+    o_r, o_d = page + pad(ks), page + pad(ks) + pad(rs)
+    if o_d + dsz > len(img) or rs == 0:
+        die("images/boot.img's sections don't fit its size")
+    try:
+        cpio = subprocess.run(["lz4", "-dc"], input=img[o_r:o_r + rs], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        die("can't unpack images/boot.img's ramdisk with lz4 (%s)" % e)
+    if cpio_file(cpio, GUARD_MARKER_SINGLE) is None:
+        die("images/boot.img's initramfs has no storage guard for a phone without slots (%s): "
+            "an INSTALL_SLOT=single release needs one (bin/omamobile initramfs)" % GUARD_MARKER_SINGLE)
+    packed = cpio_file(cpio, "/etc/omamobile-ufs-rw")
+    if packed is None or packed.decode("ascii", "replace").split() != allow:
+        die("images/boot.img's allowlist (%s) is not the descriptor's UFS_RW (%s)"
+            % ("missing" if packed is None else packed.decode("ascii", "replace").strip(), " ".join(allow)))
 
 
 def sha256(path):
@@ -283,19 +356,21 @@ def main():
     sizes = {f["path"]: f["size"] for f in files}
 
     slot, accept = install_slot(d)
+    single = slot == "single"
     writes = []
     for p in boot_images:
         if not re.match(r"^[a-z_]+$", p):
             die("bad image name %s" % p)
-        if p + "_b" not in allow:
-            die("%s_b is not on the storage-guard allowlist (UFS_RW)" % p)
+        part = p if single else p + "_b"
+        if part not in allow:
+            die("%s is not on the storage-guard allowlist (UFS_RW)" % part)
         src = "images/%s.img" % p
         if src not in sizes:
             die("the bundle has no %s" % src)
         if slot == "active":
             writes.append({"image": p, "source": src, "size": sizes[src], "partition_size": avb.get(p)})
         else:
-            writes.append({"partition": p + "_b", "source": src, "size": sizes[src],
+            writes.append({"partition": part, "source": src, "size": sizes[src],
                            "partition_size": avb.get(p)})
     if "userdata" not in allow:
         die("userdata is not on the storage-guard allowlist (UFS_RW)")
@@ -320,8 +395,30 @@ def main():
         if p not in IMAGES_ACTIVE:
             die("BOOT_IMAGES may hold only %s, not %s" % (" ".join(IMAGES_ACTIVE), p))
     for p in allow:
-        if p not in [i + "_b" for i in IMAGES_ACTIVE] + ["userdata"]:
+        if single:
+            if p != "userdata" and p not in IMAGES_ACTIVE:
+                die("UFS_RW may hold only boot images and userdata, not %s" % p)
+        elif p not in [i + "_b" for i in IMAGES_ACTIVE] + ["userdata"]:
             die("UFS_RW may hold only slot B boot images and userdata, not %s" % p)
+    if slot == "single":
+        # A phone with one of each partition: the guard accepts the bare
+        # boot names only with its single-slot marker, and the list it opens
+        # is exactly BOOT_IMAGES and userdata
+        if [p for p in allow if p != "userdata"] != boot_images:
+            die("UFS_RW must hold exactly BOOT_IMAGES and userdata on a single-slot phone (has: %s)"
+                % " ".join(allow))
+        guard_marker_single(bundle, boot_images, allow)
+        fmt = 3
+        install = {
+            "tool": "fastboot",
+            "product": codename,
+            "require_unlocked_bootloader": True,
+            "slot": "single",
+            "writes": writes,
+            "after": ["reboot"],
+            "never": NEVER_SINGLE,
+            "storage_guard": {"single": True, "images": boot_images, "marker": GUARD_MARKER_SINGLE},
+        }
     if slot == "active":
         # The guard opens the running slot's images (the packed list's slot-B
         # names, mapped by the init) and userdata, and no other partition

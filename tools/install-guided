@@ -355,10 +355,16 @@ case $INSTALL_SLOT in
     ACTIVE_SLOTS=${D[INSTALL_ACTIVE_SLOTS]-}
     [[ $ACTIVE_SLOTS =~ ^(a|b|a\ b|b\ a)$ ]] ||
       die "$conf: INSTALL_SLOT=active needs INSTALL_ACTIVE_SLOTS: the slots a release installs on (a, b, or a b)" ;;
-  *) die "$conf: INSTALL_SLOT is active or b, not '$INSTALL_SLOT'" ;;
+  single)
+    [[ ${D[BOOT_METHOD]:-android-v4} == android-v2-dttable ]] ||
+      die "$conf: INSTALL_SLOT=single belongs with BOOT_METHOD=android-v2-dttable (a phone with one set of boot partitions)"
+    [[ -z ${D[INSTALL_ACTIVE_SLOTS]+x} ]] || die "$conf: INSTALL_ACTIVE_SLOTS belongs with INSTALL_SLOT=active" ;;
+  *) die "$conf: INSTALL_SLOT is active, b or single, not '$INSTALL_SLOT'" ;;
 esac
 fmt2=0
 [[ $INSTALL_SLOT != active ]] || fmt2=1
+fmt3=0
+[[ $INSTALL_SLOT != single ]] || fmt3=1
 # How this phone's keys reach Fastboot Mode and force a restart: the
 # descriptor's words, never this program's.
 keys_fastboot=${D[INSTALL_KEYS_FASTBOOT]:-}
@@ -497,6 +503,13 @@ if ((status_only)); then
   done
   [[ -z ${S[backup_dir]:-} ]] || note "radio backup: ${S[backup_dir]}"
   exit 0
+fi
+if ((fmt3)); then
+  # A phone with one boot partition (android-v2-dttable): tools/install-phone
+  # writes it (format 3), with its own checks and its own way-back text. The
+  # guided flow's slot steps, partition names and way back are slot B's and
+  # are not written for it yet.
+  die "$conf: the guided install does not handle INSTALL_SLOT=single yet ($NAME has one boot partition): run install (tools/install-phone) directly, or --status to see this install's record"
 fi
 if [[ -f $state_file ]]; then
   [[ ${S[codename]:-} == "$CODENAME" ]] || die "$state_file is for ${S[codename]:-another phone}, not $CODENAME"

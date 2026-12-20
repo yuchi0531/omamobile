@@ -265,6 +265,17 @@ factory image for $DEVICE, written by Google's Android Flash Tool
 fastboot mode (the bootloader is still unlocked). It puts Android back and
 erases userdata. Don't lock the bootloader unless both slots hold Google's
 images."
+elif [[ $install_slot == single ]]; then
+  what_it_writes="What it writes: this phone's only boot image ($(for p in $boot_images; do printf '%s ' "$p"; done)) and
+userdata (the Arch root). That REPLACES Android on this phone and ERASES
+userdata: there is no second slot to fall back to. It never touches the
+bootloader, radio, persist, efs, modem, devinfo or vbmeta."
+  way_back="Going back to Android: Android is replaced, so the way back is the stock
+boot image for $DEVICE flashed over this one (fastboot flash boot stock-boot.img)
+and userdata erased after it. device/$DEVICE/NOTES.md in the Omamobile
+repository has the steps, and they must be read before the first flash:
+with one set of boot partitions there is no second slot to start from. Don't
+lock the bootloader while a non-stock boot image is on the phone."
 else
   what_it_writes="What it writes: slot B's boot images ($(for p in $boot_images; do printf '%s_b ' "$p"; done)) and
 userdata (the Arch root). That ERASES userdata. It never touches slot A,

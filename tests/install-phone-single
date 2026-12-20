@@ -1,0 +1,181 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# A single-slot phone's release bundle: INSTALL_SLOT=single, manifest format 3
+# (no phone, nothing flashed, --verify-only). tools/bundle-manifest writes the
+# plan from device/titanslim/device.conf and the bundle's boot.img: format 3,
+# slot single, each BOOT_IMAGES entry written to its bare partition name, then
+# userdata, then reboot, the single-slot guard marker and the allowlist the
+# initramfs actually holds. tools/install-phone --verify-only accepts it, and
+# refuses a manifest of another format, a slot's partition name, a guard that
+# is not format 3's, and a boot.img whose initramfs has no single-slot marker.
+# Needs dtc (for a board DTB) and lz4/cpio (for the initramfs).
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+skip() { printf 'ok - # skip: %s\n' "$1"; exit 0; }
+DTC=${DTC:-dtc}
+for t in "$DTC" lz4 cpio python3 zstd; do command -v "$t" >/dev/null || skip "no $t"; done
+
+t=$(mktemp -d); trap '[[ -n ${KEEP:-} ]] || rm -rf "$t"' EXIT
+# --verify-only never runs these; a stand-in at the END of PATH only answers
+# command -v for the ones this computer lacks, and one that is ever run fails
+# the test (as tests/install-slot-descriptor does)
+mkdir -p "$t/standin"
+for tool in "${FASTBOOT:-fastboot}" debugfs dumpe2fs e2fsck zstd openssl sha256sum lz4 cpio python3 timeout img2simg; do
+  command -v "$tool" >/dev/null && continue
+  printf '#!/bin/sh\necho "$0 $*" >> %q\nexit 97\n' "$t/standin-called" > "$t/standin/${tool##*/}"
+  chmod +x "$t/standin/${tool##*/}"
+done
+PATH=$PATH:$t/standin
+B=$t/bundle K=$t/out R=$t/repo
+mkdir -p "$B/images" "$K/arch/arm64/boot/dts/mediatek" "$K/include/config" "$t/images" "$R/bin" "$R/tools/lib" "$R/device/titanslim" "$t/rd/etc"
+cp bin/omamobile "$R/bin/omamobile"
+cp tools/pack-mtk-v2 "$R/tools/"
+cp tools/lib/usage.sh "$R/tools/lib/"
+cp device/titanslim/pack-boot.sh device/titanslim/device.conf "$R/device/titanslim/"
+chmod +x "$R/tools/pack-mtk-v2" "$R/device/titanslim/pack-boot.sh"
+printf 'DEVICE="${DEVICE:-titanslim}"\nSRC_DIR=%s\n' "$t/nosrc" > "$R/omamobile.conf"
+
+# The images bin/omamobile would have built: a boot.img whose initramfs is the
+# device's, with its storage guard packed
+head -c 4096 /dev/urandom > "$K/arch/arm64/boot/Image"
+printf '/dts-v1/;\n/ { compatible = "unihertz,titanslim", "mediatek,mt6771"; };\n' > "$t/board.dts"
+"$DTC" -q -I dts -O dtb -o "$K/arch/arm64/boot/dts/mediatek/mt6771-titanslim.dtb" "$t/board.dts"
+echo 7.3.9-titanslim+ > "$K/include/config/kernel.release"
+printf 'boot userdata\n' > "$t/rd/etc/omamobile-ufs-rw"; : > "$t/rd/etc/omamobile-ufs-rw-single"
+(cd "$t/rd" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 --quiet 2>/dev/null | lz4 -l -9 -q > "$K/initramfs.cpio.lz4")
+(cd "$R" && DEVICE=titanslim KERNEL_OUT="$K" bin/omamobile images) > "$t/log" 2>&1 ||
+  { cat "$t/log"; fail "bin/omamobile images packs the boot.img"; }
+cp "$K/images/boot.img" "$B/images/boot.img"
+cp "$R/device/titanslim/device.conf" "$B/device.conf"
+cp tools/install-phone "$B/install"; chmod +x "$B/install"
+
+# The root image beside the bundle, as make-bundle links it
+head -c 4096 /dev/urandom | zstd -q -o "$t/omamobile-rootfs-2026.12.20-titanslim-aarch64.img.zst"
+root=$t/omamobile-rootfs-2026.12.20-titanslim-aarch64.img.zst
+sha=$(sha256sum < "$root" | cut -d' ' -f1)
+(cd "$t" && sha256sum "$(basename "$root")" > "$root.sha256")   # the installer checks it beside the image
+sums() { (cd "$B" && find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS); }
+manifest() {
+  python3 -I tools/bundle-manifest --bundle "$B" --rootfs "$root" --rootfs-sha256 "$sha" \
+    --version 2026.12.20 --kernel-release 7.3.9-titanslim+ > "$t/bm" 2>&1 ||
+    { cat "$t/bm"; fail "bundle-manifest writes the plan"; }
+  sums
+}
+verify() { # expect exit 0 (0) or a message in $t/ip
+  "$B/install" --verify-only --unsigned --rootfs "$root" --work "$t/work" > "$t/ip" 2>&1
+}
+
+manifest
+cp "$B/manifest.json" "$t/good-manifest.json"
+python3 -I - "$B/manifest.json" <<'PY' || fail "the plan is format 3 for a single-slot phone"
+import json, sys
+m = json.load(open(sys.argv[1]))
+i = m["install"]
+assert m["format"] == 3, m["format"]
+assert i["slot"] == "single", i["slot"]
+assert i["tool"] == "fastboot"
+assert i["after"] == ["reboot"], i["after"]
+assert i["never"][0] == "a slot's name (any *_a or *_b partition)", i["never"][0]
+assert i["storage_guard"] == {"single": True, "images": ["boot"], "marker": "/etc/omamobile-ufs-rw-single"}, i["storage_guard"]
+assert [w["partition"] for w in i["writes"]] == ["boot", "userdata"], i["writes"]
+assert i["writes"][1]["source"] == "root_image" and i["writes"][1]["erases_userdata"] is True
+assert "require_matching_bootloader_slots" not in i and "accept_current_slots" not in i
+assert i["writes"][0]["size"] == __import__("os").path.getsize(sys.argv[1].replace("manifest.json", "images/boot.img"))
+PY
+pass "bundle-manifest writes format 3: slot single, bare boot and userdata, reboot only, the single-slot guard"
+
+verify || { cat "$t/ip"; fail "install-phone --verify-only accepts a format 3 bundle"; }
+grep -q "accepts the bare boot names of this phone (/etc/omamobile-ufs-rw-single)" "$t/ip" ||
+  { cat "$t/ip"; fail "verify-only names the single-slot guard it checked"; }
+pass "install-phone --verify-only accepts the bundle, checking the boot.img's single-slot guard"
+
+mutate() { # what, python expression on the manifest, expected message
+  manifest
+  python3 -I - "$B/manifest.json" "$2" <<'PY' || fail "mutating $1"
+import json, sys
+m = json.load(open(sys.argv[1]))
+exec(sys.argv[2])
+json.dump(m, open(sys.argv[1], "w"), indent=2, sort_keys=True)
+PY
+  sums
+  if verify; then fail "refuses $1"; fi
+  grep -qF -- "$3" "$t/ip" || { cat "$t/ip"; fail "refuses $1 with: $3"; }
+  pass "refuses $1"
+}
+# A manifest that is otherwise a well-formed format 2 plan: install-phone
+# refuses it at the format, before anything else
+manifest
+python3 -I - "$B/manifest.json" <<'PY' || fail "shaping a format 2 manifest"
+import json, sys
+m = json.load(open(sys.argv[1])); i = m["install"]
+m["format"] = 2
+i["slot"], i["accept_current_slots"] = "active", ["a", "b"]
+i["storage_guard"] = {"slot": "running", "images": ["boot"], "also": ["userdata"],
+                      "marker": "/etc/omamobile-ufs-rw-slot"}
+json.dump(m, open(sys.argv[1], "w"), indent=2, sort_keys=True)
+PY
+sums
+if verify; then fail "refuses a format 2 manifest"; fi
+grep -qF "has format 2, but the descriptor says INSTALL_SLOT=single (format 3)" "$t/ip" ||
+  { cat "$t/ip"; fail "refuses a format 2 manifest at the format"; }
+pass "refuses a format 2 manifest, at the format the descriptor sets"
+mutate "a slot's partition name" 'm["install"]["writes"][0]["partition"] = "boot_b"' \
+  "not exactly this phone's boot images (boot) and userdata"
+mutate "a guard that is not format 3's" 'm["install"]["storage_guard"]["single"] = False' \
+  "storage guard is not the descriptor's (single-slot marker /etc/omamobile-ufs-rw-single)"
+mutate "a plan that switches a slot" 'm["install"]["after"] = ["set-active b", "reboot"]' \
+  "must end with reboot, nothing else"
+mutate "another phone's never list" 'm["install"]["never"][0] = "slot A (any *_a partition)"' \
+  "list of what is never written is not format 3's"
+# (the good manifest was kept right after it was written)
+
+# A descriptor that names a slot's partition is refused before the images
+cp "$B/device.conf" "$t/good.conf"
+sed -i 's/^UFS_RW=.*/UFS_RW="boot_b userdata"/' "$B/device.conf"
+sums
+if verify; then fail "a slot's name in UFS_RW is refused"; fi
+grep -qF "UFS_RW names boot_b, but this phone has one of each partition" "$t/ip" ||
+  { cat "$t/ip"; fail "the refusal names the slot"; }
+cp "$t/good.conf" "$B/device.conf"
+pass "refuses a descriptor that names a slot's partition"
+
+# The boot.img's initramfs must carry the single-slot marker, or the first
+# boot would leave every boot partition read-only. bundle-manifest refuses to
+# build such a bundle, so the manifest is told the new size and hash here to
+# reach install-phone's own check. (A fresh manifest first: the mutation cases
+# above left theirs behind.)
+manifest
+rm -f "$t/rd/etc/omamobile-ufs-rw-single"
+(cd "$t/rd" && find . -mindepth 1 | cpio -o -H newc --owner=0:0 --quiet 2>/dev/null | lz4 -l -9 -q > "$t/rd-nomarker.cpio.lz4")
+"$R/device/titanslim/pack-boot.sh" -k "$K/arch/arm64/boot/Image" \
+  -d "$K/arch/arm64/boot/dts/mediatek/mt6771-titanslim.dtb" -r "$t/rd-nomarker.cpio.lz4" -o "$t/nomarker" > /dev/null 2>&1 ||
+  fail "packing a boot.img without the marker"
+cp "$t/nomarker/boot.img" "$B/images/boot.img"
+python3 -I - "$B/manifest.json" "$B/images/boot.img" <<'PY' || fail "shaping the manifest around the markerless boot.img"
+import hashlib, json, os, sys
+m, path = json.load(open(sys.argv[1])), sys.argv[2]
+size, sha = os.path.getsize(path), hashlib.sha256(open(path, "rb").read()).hexdigest()
+for f in m["files"]:
+    if f["path"] == "images/boot.img":
+        f["size"], f["sha256"] = size, sha
+for w in m["install"]["writes"]:
+    if w.get("partition") == "boot":
+        w["size"] = size
+json.dump(m, open(sys.argv[1], "w"), indent=2, sort_keys=True)
+PY
+sums
+if verify; then fail "a boot.img without the single-slot marker is refused"; fi
+grep -qF "has no storage guard for a phone without slots" "$t/ip" ||
+  { cat "$t/ip"; fail "the marker is what it refuses"; }
+pass "refuses a boot.img whose initramfs has no single-slot marker"
+
+[[ ! -e $t/standin-called ]] || fail "a stand-in for a missing program was run: $(head -1 "$t/standin-called")"
+
+# With the shipped boot.img back, the bundle verifies again
+cp "$K/images/boot.img" "$B/images/boot.img"
+cp "$t/good-manifest.json" "$B/manifest.json"
+sums
+verify || { cat "$t/ip"; fail "the bundle verifies once its boot.img is back"; }
+pass "the bundle verifies again with its own boot.img"

@@ -861,7 +861,10 @@ install. `tools/phone-provision` knows cheetah and raven only.
 ([RELEASES](RELEASES.md) §6, [ACTIVE-SLOT-PLAN](ACTIVE-SLOT-PLAN.md)):
 without them, slot B (manifest format 1, everything above). With
 `INSTALL_SLOT=active`, the slot the phone runs from, one of
-`INSTALL_ACTIVE_SLOTS` (format 2). No device has them yet. For format 2
+`INSTALL_ACTIVE_SLOTS` (format 2). `INSTALL_SLOT=single` (format 3) is a
+phone with one boot partition (`titanslim`): `tools/install-phone` writes it,
+and this guided flow refuses it until its slot-B steps have a slotless form
+(`--status` still works). For format 2
 the installer changes in these places only: step 3 asks no slot B
 question and checks no bootloader slots, and a phone running from a slot
 the release doesn't accept stops there (`current-slot-not-accepted`),

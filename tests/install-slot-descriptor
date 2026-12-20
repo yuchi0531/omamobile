@@ -7,8 +7,9 @@
 # verdict, with the same words, for each set of lines below: bin/omamobile's
 # load_device (through initramfs-config), omamobile-boot-update's
 # lib/descriptor.sh, tools/install-phone, tools/install-guided and
-# tools/bundle-manifest. No device in device/ sets either key yet. No phone,
-# nothing written.
+# tools/bundle-manifest. Only a phone with one set of boot partitions
+# (BOOT_METHOD=android-v2-dttable) may say INSTALL_SLOT=single, and the device
+# that does is titanslim. No phone, nothing written.
 #
 # The readers that check a whole descriptor (bin/omamobile, lib/descriptor.sh)
 # are asked whether they accept it. The installers stop at the next thing a
@@ -33,7 +34,12 @@ echo zz > "$t/repo/images/DEVICE"
 sed 's/^CODENAME=.*/CODENAME=zz/' device/cheetah/device.conf > "$t/base.conf"
 grep -c '^INSTALL_SLOT=\|^INSTALL_ACTIVE_SLOTS=' "$t/base.conf" >/dev/null && fail "the base descriptor sets neither key"
 for conf in device/*/device.conf; do
-  ! grep -cE '^INSTALL_(SLOT|ACTIVE_SLOTS)=' "$conf" >/dev/null || fail "$conf: no device sets INSTALL_SLOT or INSTALL_ACTIVE_SLOTS yet"
+  grep -cE '^INSTALL_(SLOT|ACTIVE_SLOTS)=' "$conf" >/dev/null || continue
+  method=$(sed -n 's/^BOOT_METHOD=//p' "$conf")
+  grep -qx 'INSTALL_SLOT=single' "$conf" ||
+    fail "$conf sets INSTALL_SLOT or INSTALL_ACTIVE_SLOTS; the only device that does says INSTALL_SLOT=single"
+  [[ $method == android-v2-dttable ]] ||
+    fail "$conf: INSTALL_SLOT=single belongs with BOOT_METHOD=android-v2-dttable, not ${method:-android-v4}"
 done
 
 # The installer checks for its programs before it reads the two keys, and
@@ -107,7 +113,7 @@ check accept INSTALL_SLOT=active INSTALL_ACTIVE_SLOTS=a
 check accept INSTALL_SLOT=active 'INSTALL_ACTIVE_SLOTS="a b"'
 check accept INSTALL_SLOT=active 'INSTALL_ACTIVE_SLOTS="b a"'
 check accept INSTALL_SLOT=active INSTALL_ACTIVE_SLOTS=b
-bad_slot() { echo "refuse: INSTALL_SLOT is active or b, not '${1-}'"; }
+bad_slot() { echo "refuse: INSTALL_SLOT is active, b or single, not '${1-}'"; }
 needs="refuse: INSTALL_SLOT=active needs INSTALL_ACTIVE_SLOTS: the slots a release installs on (a, b, or a b)"
 belongs="refuse: INSTALL_ACTIVE_SLOTS belongs with INSTALL_SLOT=active"
 check "$(bad_slot a)" INSTALL_SLOT=a
@@ -122,5 +128,11 @@ check "$needs" INSTALL_SLOT=active 'INSTALL_ACTIVE_SLOTS="a b a"'
 check "$belongs" INSTALL_ACTIVE_SLOTS=a
 check "$belongs" INSTALL_SLOT=b INSTALL_ACTIVE_SLOTS=a
 check "$belongs" INSTALL_SLOT=b INSTALL_ACTIVE_SLOTS=
+# INSTALL_SLOT=single is a phone with one set of boot partitions: this fixture
+# is an A/B descriptor (BOOT_METHOD android-v4), so every reader refuses it with
+# the same words, before anything else about the key
+single_bad="refuse: INSTALL_SLOT=single belongs with BOOT_METHOD=android-v2-dttable (a phone with one set of boot partitions)"
+check "$single_bad" INSTALL_SLOT=single
+check "$single_bad" INSTALL_SLOT=single INSTALL_ACTIVE_SLOTS=a
 [[ ! -e $t/standin-called ]] || fail "a stand-in for a missing program was run: $(head -1 "$t/standin-called")"
 pass "INSTALL_SLOT and INSTALL_ACTIVE_SLOTS: bin/omamobile, lib/descriptor.sh, install-phone, install-guided and bundle-manifest agree on $n descriptors, in the same words"
