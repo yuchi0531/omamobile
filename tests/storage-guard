@@ -111,7 +111,7 @@ for f in $B/sys/block/\$n/ro $B/sys/block/*/\$n/ro; do [ -f "\$f" ] && echo 1 > 
 exit 0
 EOF
 chmod +x "$t/bin/blockdev"
-parts="boot_a boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata persist efs modem_b vbmeta_b devinfo"
+parts="boot_a boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata persist efs modem_b vbmeta_b devinfo boot"
 parts+=" init_boot_a vendor_boot_a vendor_kernel_boot_a dtbo_a modem_a vbmeta_a"
 # fake_disks [SLOT]: the boot runs from slot B unless SLOT says otherwise
 # (bootconfig as the Pixels pass it; "none" for no suffix at all)
@@ -341,3 +341,60 @@ pass "a malformed LUN list leaves every LUN but sda read-only"
 fake_disks
 printf 'boot_b userdata persist\n' > "$B/etc/omamobile-ufs-rw"; printf 'sde\n' > "$B/etc/omamobile-ufs-rw-luns"
 closed "a closed allowlist with a LUN list" "allowlist names persist"
+
+# --- Single-slot phone (android-v2-dttable) --------------------------------
+# It has one of each partition, so it names them themselves: the packed
+# allowlist is bare names and the image carries the single-slot marker
+# instead of the slot marker.
+mkdir -p "$R/device/single"
+sed 's/^CODENAME=.*/CODENAME=single/' device/titanslim/device.conf > "$R/device/single/device.conf"
+(cd "$R" && DEVICE=single bin/omamobile initramfs-config "$t/etc-single") > "$t/log" 2>&1 \
+  || { cat "$t/log"; fail "single: initramfs-config"; }
+[[ $(cat "$t/etc-single/omamobile-ufs-rw") == "boot userdata" ]] || fail "single packs its bare UFS_RW"
+[[ -e $t/etc-single/omamobile-ufs-rw-single ]] || fail "single packs the single-slot marker"
+[[ ! -e $t/etc-single/omamobile-ufs-rw-slot ]] || fail "single packs no slot marker"
+pass "a single-slot descriptor packs its bare allowlist and the single-slot marker"
+
+# A slot's name in such a descriptor is refused before anything is packed
+cp "$R/device/single/device.conf" "$t/single.conf"
+sed -i 's/^UFS_RW=.*/UFS_RW="boot_b userdata"/' "$R/device/single/device.conf"
+rm -rf "$t/etc-single-bad"
+if (cd "$R" && DEVICE=single bin/omamobile initramfs-config "$t/etc-single-bad") > "$t/log" 2>&1; then
+  fail "a single-slot descriptor refuses a slot name in UFS_RW"
+fi
+grep -q "UFS_RW names boot_b, but this phone has one of each partition" "$t/log" \
+  || { cat "$t/log"; fail "the single-slot refusal names the slot"; }
+cp "$t/single.conf" "$R/device/single/device.conf"
+pass "a single-slot descriptor refuses a slot's name in UFS_RW"
+
+# Boot time: the bare list and its marker, with no slot suffix anywhere
+fake_disks none
+cp "$t/etc-single/omamobile-ufs-rw" "$t/etc-single/omamobile-ufs-rw-single" "$B/etc/"
+guard
+[[ $(writable | sorted) == "boot userdata" ]] || { cat "$B/dev/kmsg"; fail "single: boot and userdata writable (got: $(writable))"; }
+grep -q "single-slot phone: its boot images are the allowlisted ones" "$B/dev/kmsg" || fail "single: says so on kmsg"
+disk_checks single
+pass "a single-slot phone leaves boot and userdata writable, and nothing else"
+
+# The marker is what allows the bare names: without it the bare list closes
+fake_disks none
+cp "$t/etc-single/omamobile-ufs-rw" "$B/etc/"
+guard
+[[ -z $(writable) ]] || fail "single: a bare list without the marker leaves everything read-only"
+grep -q "allowlist names boot, which is never writable" "$B/dev/kmsg" || fail "single: the bare name is refused"
+pass "a bare allowlist without the single-slot marker closes the guard"
+
+# Both markers, or a slot's name beside the single marker, close it too
+fake_disks none
+cp "$t/etc-single/omamobile-ufs-rw" "$t/etc-single/omamobile-ufs-rw-single" "$B/etc/"
+printf 'running\n' > "$B/etc/omamobile-ufs-rw-slot"
+guard
+[[ -z $(writable) ]] || fail "both markers: every partition read-only"
+grep -q "both guard markers are packed" "$B/dev/kmsg" || fail "both markers are named on kmsg"
+rm -f "$B/etc/omamobile-ufs-rw-slot"
+printf 'boot_b userdata\n' > "$B/etc/omamobile-ufs-rw"
+guard
+[[ -z $(writable) ]] || fail "a slot image with the single marker: every partition read-only"
+grep -q "allowlist names boot_b, but this image is for a phone without slots" "$B/dev/kmsg" \
+  || fail "the slot image is refused with the single marker"
+pass "both markers, or a slot image with the single marker, close the guard"

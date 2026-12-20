@@ -1,0 +1,122 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# BOOT_METHOD=android-v2-dttable: a single-slot phone's boot image (no phone,
+# nothing flashed). bin/omamobile images packs it through its device's
+# pack-boot.sh: Android boot image header v2, page 2048, the board DTB wrapped
+# in a MediaTek dttable (dt_table_header, magic 0xd7b7ab1e) in the header's
+# dtb field, and the initramfs as the ramdisk. The descriptor's load addresses,
+# OS version and CMDLINE reach the header. flash writes the bare `boot`
+# partition (never boot_b, never --set-active) and never reads current-slot.
+# A descriptor that names a slot's partition, or a hand-made layout that does
+# not match, is refused. Needs dtc on PATH (or $DTC) to compile the board DTB.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+skip() { printf 'ok - # skip: %s\n' "$1"; exit 0; }
+DTC=${DTC:-dtc}
+command -v "$DTC" >/dev/null || skip "no dtc (it compiles this test's board DTB)"
+
+t=$(mktemp -d); trap '[[ -n ${KEEP:-} ]] || rm -rf "$t"' EXIT
+R=$t/repo K=$t/out
+mkdir -p "$R/bin" "$R/tools/lib" "$R/device/titanslim" "$R/device/ab" "$K/arch/arm64/boot/dts/mediatek" \
+  "$K/include/config" "$t/bin"
+cp bin/omamobile "$R/bin/omamobile"
+cp tools/pack-mtk-v2 "$R/tools/"
+cp tools/lib/usage.sh "$R/tools/lib/"
+cp device/titanslim/pack-boot.sh device/titanslim/device.conf "$R/device/titanslim/"
+chmod +x "$R/tools/pack-mtk-v2" "$R/device/titanslim/pack-boot.sh"
+printf 'DEVICE="${DEVICE:-titanslim}"\nSRC_DIR=%s\n' "$t/nosrc" > "$R/omamobile.conf"
+printf '#!/bin/sh\nexit 0\n' > "$R/tools/phone-ssh"; chmod +x "$R/tools/phone-ssh"
+
+# The kernel build's outputs: any Image (the packer gzips it), a board DTB
+# with the phone's compatible, an initramfs (lz4, what bin/omamobile packs).
+head -c 4096 /dev/urandom > "$K/arch/arm64/boot/Image"
+cat > "$t/board.dts" <<'EOF'
+/dts-v1/;
+/ { compatible = "unihertz,titanslim", "mediatek,mt6771"; model = "Unihertz Titan Slim"; };
+EOF
+"$DTC" -q -I dts -O dtb -o "$K/arch/arm64/boot/dts/mediatek/mt6771-titanslim.dtb" "$t/board.dts"
+echo 7.3.9-titanslim+ > "$K/include/config/kernel.release"
+if command -v lz4 >/dev/null && command -v cpio >/dev/null; then
+  mkdir -p "$t/rd"; : > "$t/rd/init"
+  (cd "$t/rd" && find . | cpio -o -H newc 2>/dev/null | lz4 -l -9 - > "$K/initramfs.cpio.lz4")
+else
+  head -c 512 /dev/urandom > "$K/initramfs.cpio.lz4"
+fi
+om() { (cd "$R" && DEVICE=titanslim KERNEL_OUT="$K" bin/omamobile "$@"); }
+
+om images > "$t/log" 2>&1 || { cat "$t/log"; fail "images packs android-v2-dttable"; }
+grep -q 'Boot image (header v2, dttable in the dtb field)' "$t/log" || fail "images says what it packs"
+[[ -f $K/images/boot.img ]] || fail "images writes boot.img"
+[[ $(cat $K/images/DEVICE) == titanslim ]] || fail "images records the device"
+
+# The header the phone's LK reads, field by field
+python3 -I - "$K/images/boot.img" <<'PY' || fail "boot.img is header v2 with the descriptor's values"
+import struct, sys
+img = open(sys.argv[1], "rb").read()
+h = struct.unpack_from("<8s10I16s512s32s1024sIQIIQ", img, 0)
+(magic, ks, ka, rs, ra, ss, sa, tags, page, hv, osv, _n, cmd, _i, _e,
+ _rds, _rdo, hsz, dsz, dsa) = h
+assert magic == b"ANDROID!", magic
+assert hv == 2 and hsz == 1660, (hv, hsz)
+assert page == 2048, page
+assert ka == 0x40080000, hex(ka)
+assert ra == 0x55000000, hex(ra)
+assert tags == 0x54000000, hex(tags)
+assert dsa == 0x54000000, hex(dsa)
+assert sa == 0, sa
+assert ks > 0 and rs > 0 and dsz > 64, (ks, rs, dsz)
+# os_version 11.0.0 / 2022-03, as AOSP encodes it
+assert ((osv >> 25) & 0x7f) == 11, hex(osv)
+assert ((osv >> 4) & 0x7f) == 22 and (osv & 0xf) == 3, hex(osv)
+assert cmd.rstrip(b"\0").decode() == (
+    "bootopt=64S3,32N2,64N2 console=tty0 console=ttyMT3,921600n1 loglevel=8 rdinit=/init"), cmd
+# The dtb section is a dttable whose one entry is a plain FDT
+body = img[page + -(-ks // page) * page + -(-rs // page) * page:]
+m, tot, hsz2, esz, n, eoff, psz, ver = struct.unpack_from(">8I", body, 0)
+assert m == 0xd7b7ab1e and n == 1 and hsz2 == 32 and esz == 32 and psz == 2048 and ver == 0, (m, n, hsz2)
+dt_size, dt_off = struct.unpack_from(">2I", body, eoff)
+assert body[dt_off:dt_off + 4] == b"\xd0\x0d\xfe\xed", "the dttable entry is not an FDT"
+assert tot == dt_off + dt_size, (tot, dt_off, dt_size)
+PY
+pass "images packs a header-v2 boot.img with the descriptor's addresses, OS version and CMDLINE, and a one-entry dttable whose entry is the board FDT"
+
+# flash: the bare partition, no slot, no --set-active, no current-slot read
+printf '%s\n' '#!/bin/sh' 'echo "fastboot $*" >> "$CALLS"' 'case "$1" in' \
+  '  devices) printf "TS1234\tfastboot\n" ;;' '  getvar) if [ "$2" = "current-slot" ]; then echo FAILED; exit 1; fi ;;' \
+  '  flash) echo OKAY ;;' 'esac' 'exit 0' > "$t/bin/fastboot"
+chmod +x "$t/bin/fastboot"
+PATH="$t/bin:$PATH" CALLS="$t/calls" om flash > "$t/flash" 2>&1 || { cat "$t/flash"; fail "flash accepts android-v2-dttable"; }
+grep -q "Single-slot phone: writing boot by the bare partition names" "$t/flash" || fail "flash says it writes the bare partition"
+grep -qx "fastboot -s TS1234 flash boot $K/images/boot.img" "$t/calls" || { cat "$t/calls"; fail "flash writes the bare boot partition"; }
+! grep -q "set-active" "$t/calls" || fail "flash switched a slot"
+! grep -q "current-slot" "$t/calls" || fail "flash read a slot"
+pass "flash writes the bare boot partition and reboots, without a slot switch or a slot read"
+
+# A slot's name, an extra image or a missing CMDLINE is refused at load time
+refused() { # what, sed expression, expected message
+  cp "$R/device/titanslim/device.conf" "$t/good.conf"
+  sed "$2" "$t/good.conf" > "$R/device/titanslim/device.conf"
+  if om images > "$t/log" 2>&1; then fail "refuses $1"; fi
+  grep -qF -- "$3" "$t/log" || { cat "$t/log"; fail "refuses $1 with: $3"; }
+  cp "$t/good.conf" "$R/device/titanslim/device.conf"
+}
+refused "a slot's name in UFS_RW" 's/^UFS_RW=.*/UFS_RW="boot_b userdata"/' "one of each partition"
+refused "a boot image a single-slot phone has none of" 's/^BOOT_IMAGES=.*/BOOT_IMAGES="boot dtbo"/' "may hold only boot"
+refused "a missing CMDLINE" '/^CMDLINE=/d' "CMDLINE is missing"
+refused "an OS_VERSION that is not A.B.C" 's/^OS_VERSION=.*/OS_VERSION="11"/' "OS_VERSION must be A.B.C"
+refused "an OS_PATCH_LEVEL that is not YYYY-MM" 's/^OS_PATCH_LEVEL=.*/OS_PATCH_LEVEL="2022"/' "OS_PATCH_LEVEL must be YYYY-MM"
+pass "a slot name, an extra boot image and bad header values are refused before anything is built"
+
+# The A/B path is untouched: an android-v4 descriptor still needs slot B's
+# names, and a bare one is refused.
+mkdir -p "$R/device/ab"
+sed -e 's/^CODENAME=.*/CODENAME=ab/' -e 's/^UFS_RW=.*/UFS_RW="boot userdata"/' \
+  device/cheetah/device.conf > "$R/device/ab/device.conf"
+if (cd "$R" && DEVICE=ab KERNEL_OUT="$K" bin/omamobile images) > "$t/log" 2>&1; then
+  fail "an android-v4 descriptor refuses a bare UFS_RW"
+fi
+grep -qF "UFS_RW may hold only *_b partitions and userdata, not boot" "$t/log" \
+  || { cat "$t/log"; fail "the android-v4 refusal is the old one, word for word"; }
+pass "an android-v4 descriptor still refuses a bare allowlist, with its own words"

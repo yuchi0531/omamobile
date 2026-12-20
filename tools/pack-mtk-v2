@@ -1,0 +1,301 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# pack-mtk-v2 - Android boot image (header v2) + MediaTek dttable packer for
+#               the Unihertz Titan Slim (MT6771, single-slot, non-A/B), called
+#               by device/titanslim/pack-boot.sh and bin/omamobile images.
+#
+# Geometry below is the stock device's own, copied from
+# upstream/unihertz-titanslim-pocket/deviceinfo-TitanSlim (load addresses
+# 0x40080000 kernel / 0x55000000 ramdisk / 0x54000000 tags and dtb) and from the
+# stock boot image's dttable (upstream/unihertz-titanslim-pocket/
+# TitanSlim-mt6771.dtb: AOSP dt_table_header, magic 0xd7b7ab1e, page 2048,
+# header_size 32, dt_entry_size 32, 1 entry, version 0).
+#
+# Tools: uses mkbootimg / mkdtboimg when they are on PATH (AOSP
+# platform/system/tools/mkbootimg, platform/system/libufdt). Otherwise it
+# packs the image itself with the python embedded at the bottom of this file,
+# so it needs nothing but bash, coreutils, gzip and python3. The embedded
+# verifier always runs and re-reads what was written.
+#
+# Not done here: the AVB footer. The boot partition is 32 MiB
+# (deviceinfo_bootimg_partition_size=33554432); upstream Halium runs
+# `avbtool add_hash_footer --partition_size 33554432` as the next step and we
+# must too, before flashing (see work/analysis/boot-image.md).
+#
+# Usage:
+#   pack-mtk-v2 -k Image|Image.gz -d <board.dtb|board.dttable> \
+#                [-r initramfs.cpio.gz] [-o outdir] [--cmdline "..."] \
+#                [--no-gzip]
+#
+#   -k  kernel, raw arm64 Image or an already gzipped Image.gz. A raw Image is
+#       gzipped deterministically (gzip -9 -n), which is what the stock boot
+#       image carries and what keeps a 39 MB mainline Image inside 32 MiB.
+#   -d  board DTB. A plain FDT (magic 0xd00dfeed) is wrapped into the MTK
+#       dttable; a file that is already a dttable (magic 0xd7b7ab1e, stock
+#       TitanSlim-mt6771.dtb) is passed through unchanged.
+#   -r  optional ramdisk/initramfs. Omitted -> empty ramdisk section.
+#   -o  output directory, default ./out.
+#
+# Outputs: $OUT/boot.img, $OUT/<dtb basename>.dttable and a verification
+# summary on stdout. Exit status is non-zero if any check fails.
+
+set -euo pipefail
+
+BASE=0x40000000
+KERNEL_OFF=0x00080000
+RAMDISK_OFF=0x15000000
+SECOND_OFF=0x00f00000
+TAGS_OFF=0x14000000
+DTB_OFF=0x14000000
+PAGESIZE=2048
+HEADER_VERSION=2
+OS_VERSION=11.0.0
+OS_PATCH=2022-03
+PARTITION_BYTES=33554432
+# deviceinfo_kernel_cmdline (deviceinfo-TitanSlim:11). LK adds its own
+# androidboot.* and the bootopt cluster setup is taken from here.
+CMDLINE="bootopt=64S3,32N2,64N2 buildvariant=user security=apparmor rodata=0 init=/init"
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    # --help is the tool's own header comment (tests/tools-help), wherever it
+    # is run from.
+    source "$(dirname -- "$0")/lib/usage.sh"
+    usage_from_header "$0"
+    exit 0
+}
+
+KERNEL= RAMDISK= DTB= OUT=out GZIP=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+    -k|--kernel)     KERNEL=${2:?}; shift ;;
+    -d|--dtb)        DTB=${2:?}; shift ;;
+    -r|--ramdisk)    RAMDISK=${2:?}; shift ;;
+    -o|--out)        OUT=${2:?}; shift ;;
+    --cmdline)       CMDLINE=${2:?}; shift ;;
+    --no-gzip)       GZIP=0 ;;
+    -h|--help)       usage ;;
+    *) die "unknown option $1" ;;
+    esac
+    shift
+done
+
+[ -n "$KERNEL" ] || die "no kernel: -k <Image|Image.gz>"
+[ -n "$DTB" ] || die "no dtb: -d <board.dtb|board.dttable>"
+[ -f "$KERNEL" ] || die "kernel not found: $KERNEL"
+[ -f "$DTB" ] || die "dtb not found: $DTB"
+[ -z "$RAMDISK" ] || [ -f "$RAMDISK" ] || die "ramdisk not found: $RAMDISK"
+
+mkdir -p "$OUT"
+DTB_NAME="$(basename "${DTB%.dtb}")"
+DTTABLE="$OUT/$DTB_NAME.dttable"
+BOOTIMG="$OUT/boot.img"
+
+# ---- dttable: plain FDT -> MTK dttable, or pass an existing dttable through
+DT_MAGIC=$(od -An -tx1 -N4 "$DTB" | tr -d ' \n')
+if [ "$DT_MAGIC" = d7b7ab1e ]; then
+    echo "dttable: $DTB is already a dttable, passing it through"
+    cp "$DTB" "$DTTABLE"
+elif [ "$DT_MAGIC" = d00dfeed ]; then
+    MKDTBOIMG=$(command -v mkdtboimg.py || command -v mkdtboimg || true)
+    if [ -n "$MKDTBOIMG" ]; then
+        echo "dttable: wrapping with $MKDTBOIMG"
+        "$MKDTBOIMG" create "$DTTABLE" "$DTB" >/dev/null
+    else
+        echo "dttable: wrapping with the embedded python (no mkdtboimg on PATH)"
+        python3 - mkdtboimg "$DTB" "$DTTABLE" "$PAGESIZE" <<'PY' || die "mkdtboimg fallback failed"
+import struct, sys
+MAGIC = 0xd7b7ab1e
+
+def pad(b, page):
+    r = len(b) % page
+    return b + b"\0" * (page - r) if r else b
+
+dtb, out, page = sys.argv[2], sys.argv[3], int(sys.argv[4], 0)
+fdt = open(dtb, "rb").read()
+if len(fdt) < 40 or fdt[:4] != b"\xd0\x0d\xfe\xed":
+    sys.exit(f"{dtb}: not an FDT (magic {fdt[:4].hex()})")
+if struct.unpack(">I", fdt[4:8])[0] != len(fdt):
+    sys.exit(f"{dtb}: FDT totalsize disagrees with file size")
+# dt_table_header: magic, total_size, header_size, dt_entry_size,
+# dt_entry_count, dt_entries_offset, page_size, version
+header_size, entry_size, count, entries_off = 32, 32, 1, 32
+data_off = header_size + entry_size * count
+header = struct.pack(">8I", MAGIC, data_off + len(fdt), header_size,
+                     entry_size, count, entries_off, page, 0)
+# dt_table_entry: dt_size, dt_offset, id, rev, custom[4]
+entry = struct.pack(">2I6I", len(fdt), data_off, 0, 0, 0, 0, 0, 0)
+data = header + entry + fdt
+# mkdtboimg pads the file to page_size; the header's total_size stays unpadded
+r = len(data) % page
+if r:
+    data += b"\0" * (page - r)
+open(out, "wb").write(data)
+print(f"{out}: total_size {data_off + len(fdt)} (file {len(data)}, page {page}), 1 entry")
+PY
+    fi
+else
+    die "unexpected dtb magic 0x$DT_MAGIC in $DTB (want FDT 0xd00dfeed or dttable 0xd7b7ab1e)"
+fi
+
+# ---- kernel: gzip a raw Image the way the stock boot image carries it
+KERNEL_IMG="$OUT/Image.gz"
+case "$KERNEL" in
+*.gz) cp "$KERNEL" "$KERNEL_IMG" ;;
+*)    if [ "$GZIP" = 1 ]; then
+          gzip -9 -n -c "$KERNEL" > "$KERNEL_IMG"
+      else
+          cp "$KERNEL" "$KERNEL_IMG"
+      fi ;;
+esac
+RAMDISK_IMG=${RAMDISK:-/dev/null}
+
+# ---- boot.img: AOSP mkbootimg when present, else the embedded packer
+MKBOOTIMG=$(command -v mkbootimg.py || command -v mkbootimg || true)
+if [ -n "$MKBOOTIMG" ]; then
+    echo "boot.img: packing with $MKBOOTIMG"
+    "$MKBOOTIMG" \
+        --kernel "$KERNEL_IMG" --ramdisk "$RAMDISK_IMG" \
+        --dtb "$DTTABLE" --dtb_offset "$DTB_OFF" \
+        --header_version "$HEADER_VERSION" --pagesize "$PAGESIZE" \
+        --base "$BASE" --kernel_offset "$KERNEL_OFF" \
+        --ramdisk_offset "$RAMDISK_OFF" --second_offset "$SECOND_OFF" \
+        --tags_offset "$TAGS_OFF" \
+        --os_version "$OS_VERSION" --os_patch_level "$OS_PATCH" \
+        --cmdline "$CMDLINE" -o "$BOOTIMG"
+else
+    echo "boot.img: packing with the embedded python (no mkbootimg on PATH)"
+    python3 - mkbootimg "kernel=$KERNEL_IMG" "ramdisk=$RAMDISK_IMG" \
+        "dtb=$DTTABLE" "out=$BOOTIMG" "base=$BASE" "kernel_off=$KERNEL_OFF" \
+        "ramdisk_off=$RAMDISK_OFF" "tags_off=$TAGS_OFF" \
+        "dtb_off=$DTB_OFF" "pagesize=$PAGESIZE" \
+        "header_version=$HEADER_VERSION" "os_version=$OS_VERSION" \
+        "os_patch=$OS_PATCH" "partition=$PARTITION_BYTES" "cmdline=$CMDLINE" <<'PY' \
+        || die "mkbootimg fallback failed"
+import hashlib, struct, sys
+
+def pad(b, page):
+    r = len(b) % page
+    return b + b"\0" * (page - r) if r else b
+
+def main(argv):
+    o = {}
+    for a in argv:
+        k, eq, v = a.partition("=")
+        o[k] = v
+    page = int(o["pagesize"], 0)
+    page_bytes = page
+    base = int(o["base"], 0)
+    kaddr, raddr, taddr, daddr = (base + int(o[s], 0) for s in
+        ("kernel_off", "ramdisk_off", "tags_off", "dtb_off"))
+    kernel = open(o["kernel"], "rb").read()
+    ramdisk = open(o["ramdisk"], "rb").read() if o["ramdisk"] not in ("", "/dev/null") else b""
+    dtb = open(o["dtb"], "rb").read()
+    if dtb[:4] != b"\xd7\xb7\xab\x1e":
+        sys.exit(f"{o['dtb']}: not a dttable")
+    cmd = o["cmdline"].encode()
+    if len(cmd) > 511:
+        sys.exit(f"cmdline is {len(cmd)} bytes; the header holds 512 with its NUL")
+    ver = [int(x) for x in o["os_version"].split(".")]
+    ver += [0] * (3 - len(ver))
+    yr, mo = (int(x) for x in o["os_patch"].split("-"))
+    # AOSP parse_os_version: 7 bits each, then the patch level below it
+    os_version = (((ver[0] << 14) | (ver[1] << 7) | ver[2]) << 11
+                  | ((yr - 2000) << 4) | mo)
+    # AOSP mkbootimg writes 0 for the address of an empty ramdisk/second stage
+    ramdisk_addr = raddr if ramdisk else 0
+    # AOSP boot image id: sha1 over each section and its little-endian size,
+    # including the empty second stage and recovery_dtbo as four zero bytes
+    sha = hashlib.sha1()
+    for b in (kernel, ramdisk, b"", b"", dtb):
+        sha.update(b)
+        sha.update(struct.pack("<I", len(b)))
+    ident = sha.digest()
+    header = struct.pack(
+        "<8s10I16s512s32s1024sIQIIQ", b"ANDROID!",
+        len(kernel), kaddr, len(ramdisk), ramdisk_addr, 0, 0,
+        taddr, page, int(o["header_version"], 0), os_version,
+        b"", cmd, ident, b"",
+        0, 0, 1660, len(dtb), daddr)
+    img = pad(header, page_bytes) + pad(kernel, page_bytes) + \
+        pad(ramdisk, page_bytes) + pad(dtb, page_bytes)
+    limit = int(o["partition"], 0)
+    if len(img) > limit:
+        sys.exit(f"image is {len(img)} bytes, boot partition is {limit}: shrink it")
+    open(o["out"], "wb").write(img)
+    print(f"{o['out']}: {len(img)} bytes (kernel {len(kernel)} + ramdisk "
+          f"{len(ramdisk)} + dttable {len(dtb)}), {limit - len(img)} bytes spare")
+
+main(sys.argv[1:])
+PY
+fi
+
+# ---- verify: re-read the two files we just wrote
+python3 - "$BOOTIMG" "$DTTABLE" "$KERNEL_IMG" "$RAMDISK_IMG" <<'PY'
+import struct, sys
+img_p, dt_p, k_p, r_p = sys.argv[1:5]
+img = open(img_p, "rb").read()
+dt = open(dt_p, "rb").read()
+kern = open(k_p, "rb").read()
+ram = open(r_p, "rb").read() if r_p not in ("", "/dev/null") else b""
+
+def pad(b, page):
+    r = len(b) % page
+    return b + b"\0" * (page - r) if r else b
+
+h = struct.unpack_from("<8s10I16s512s32s1024sIQIIQ", img, 0)
+(magic, ks, ka, rs, ra, ss, sa, tags, page, hv, osv, name, cmd, ident, extra,
+ rds, rdo, hsz, dsz, dsa) = h
+# payload offsets: header page, then one padded page per non-empty section
+# (second stage and recovery_dtbo are always empty in this packer)
+dt_off = page + len(pad(kern, page)) + len(pad(ram, page))
+checks = [
+    (magic == b"ANDROID!", f"magic {magic!r}"),
+    (hv == 2, f"header_version {hv}"),
+    (hsz == 1660, f"header_size {hsz}"),
+    (page == 2048, f"page_size {page}"),
+    (ka == 0x40080000, f"kernel_addr {ka:#x}"),
+    (ra == (0x55000000 if rs else 0), f"ramdisk_addr {ra:#x}"),
+    (sa == 0, f"second_addr {sa:#x}"),
+    (tags == 0x54000000, f"tags_addr {tags:#x}"),
+    (dsa == 0x54000000, f"dtb_addr {dsa:#x}"),
+    (rds == 0 and rdo == 0, f"recovery_dtbo {rds}/{rdo}"),
+    (ss == 0, f"second_size {ss}"),
+    (ks == len(kern), f"kernel_size {ks} vs {len(kern)}"),
+    (rs == len(ram), f"ramdisk_size {rs} vs {len(ram)}"),
+    (dsz == len(dt), f"dtb_size {dsz} vs {len(dt)}"),
+    (dt[:4] == b"\xd7\xb7\xab\x1e", f"dttable magic {dt[:4].hex()}"),
+    (img[page:page + ks] == kern, "kernel payload"),
+    (img[page + len(pad(kern, page)):page + len(pad(kern, page)) + rs] == ram,
+     "ramdisk payload"),
+    (img[dt_off:dt_off + len(dt)] == dt, "dtb payload"),
+]
+bad = [(ok, msg) for ok, msg in checks if not ok]
+ver = (osv >> 25) & 0x7f, (osv >> 18) & 0x7f, (osv >> 11) & 0x7f
+patch = ((osv >> 4) & 0x7f) + 2000, osv & 0xf
+print(f"verify: {img_p}")
+print(f"  magic ANDROID!, header v{hv} (header_size {hsz}), page {page}")
+print(f"  kernel  {ks} bytes @ {ka:#x}")
+print(f"  ramdisk {rs} bytes @ {ra:#x}")
+print(f"  dtb     {dsz} bytes @ {dsa:#x} (dttable)")
+print(f"  tags @ {tags:#x}  os_version {ver[0]}.{ver[1]}.{ver[2]} patch {patch[0]:04d}-{patch[1]:02d}")
+print(f"  cmdline {cmd.rstrip(chr(0).encode()).decode()!r}")
+dh = struct.unpack_from(">8I", dt, 0)
+print(f"verify: {dt_p}")
+print(f"  magic {dh[0]:#x} total {dh[1]} header_size {dh[2]} entry_size {dh[3]} "
+      f"entries {dh[4]} entries_offset {dh[5]} page_size {dh[6]} version {dh[7]}")
+e = struct.unpack_from(">2I6I", dt, dh[5])
+print(f"  entry0 dt_size {e[0]} dt_offset {e[1]} id {e[2]} rev {e[3]}")
+if dt[e[1]:e[1] + 4] != b"\xd0\x0d\xfe\xed":
+    bad.append((False, "dttable entry0 is not an FDT"))
+    print("  entry0: no FDT magic")
+else:
+    f = struct.unpack_from(">10I", dt, e[1])
+    print(f"  entry0 FDT totalsize {f[1]} version {f[5]}")
+for ok, msg in bad:
+    print(f"FAIL {msg}")
+sys.exit(1 if bad else 0)
+PY
+echo "ok: boot.img + dttable verified ($OUT)"
