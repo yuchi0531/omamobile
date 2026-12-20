@@ -106,12 +106,18 @@ USAGE
 say() { printf '\e[1m==> %s\e[0m\n' "$*"; }
 die() { printf '\e[31merror:\e[0m %s\n' "$*" >&2; exit 1; }
 
-# Every name a descriptor's UFS_RW may hold: slot B's boot images and
-# userdata. Never persist, efs*, modem*, devinfo, vbmeta*, bootloader, radio
-# or anything in slot A. initramfs/init's ufs_rw_load accepts the same set.
-# The names are in slot form: the init maps each X_b to X of the slot the
-# phone runs from, and leaves the other slot read-only (ACTIVE-SLOT-PLAN §4).
-UFS_RW_ALLOWED="boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata"
+# Every name a descriptor's UFS_RW may hold: boot images and userdata. Never
+# persist, efs*, modem*, devinfo, vbmeta*, bootloader, radio or anything in
+# slot A. initramfs/init's ufs_rw_load accepts the same set.
+#
+# A/B phones (every method but android-v2-dttable) name slot B's images in
+# slot form: the init maps each X_b to X of the slot the phone runs from and
+# leaves the other slot read-only (ACTIVE-SLOT-PLAN §4). A single-slot phone
+# (BOOT_METHOD=android-v2-dttable) has no *_a/*_b names at all: it names the
+# partitions themselves, and its initramfs carries the marker that says so.
+UFS_RW_ALLOWED_AB="boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata"
+UFS_RW_ALLOWED_SINGLE="boot dtbo userdata"
+UFS_RW_ALLOWED=$UFS_RW_ALLOWED_AB
 
 # Load device/$DEVICE/device.conf into DEV_* variables. The descriptor is data,
 # not shell: only KEY=value and KEY="value" lines, no $, backticks or
@@ -132,9 +138,12 @@ load_device() {
     fi
   done < "$file"
   case $DEV_BOOT_METHOD in
-    android-v4|android-v0|qcom-abl|ram-only) ;;
-    *) die "$file: unsupported BOOT_METHOD=$DEV_BOOT_METHOD; this command supports android-v4, android-v0, qcom-abl and ram-only" ;;
+    android-v4|android-v0|android-v2-dttable|qcom-abl|ram-only) ;;
+    *) die "$file: unsupported BOOT_METHOD=$DEV_BOOT_METHOD; this command supports android-v4, android-v0, android-v2-dttable, qcom-abl and ram-only" ;;
   esac
+  # The allowlist's name form follows the method: slot B's images, or the bare
+  # names of a phone with no slots.
+  [[ $DEV_BOOT_METHOD != android-v2-dttable ]] || UFS_RW_ALLOWED=$UFS_RW_ALLOWED_SINGLE
   [[ $DEV_CODENAME == "$DEVICE" ]] || die "$file: CODENAME=$DEV_CODENAME, expected $DEVICE"
   if [[ $DEV_BOOT_METHOD == ram-only ]]; then
     [[ ${DEV_BOOT_IMAGES+x} && -z $DEV_BOOT_IMAGES && ${DEV_UFS_RW+x} && -z $DEV_UFS_RW ]] \
@@ -149,9 +158,17 @@ load_device() {
   [[ -n ${DEV_UFS_RW:-} ]] || die "$file: UFS_RW is missing"
   [[ $DEV_UFS_RW =~ $rw_chars ]] || die "$file: UFS_RW may hold only partition names ([a-z0-9_]) separated by spaces"
   for p in $DEV_UFS_RW; do
-    [[ $p == *_b || $p == userdata ]] || die "$file: UFS_RW may hold only *_b partitions and userdata, not $p"
-    [[ " $UFS_RW_ALLOWED " == *" $p "* ]] \
-      || die "$file: UFS_RW may hold only slot B boot images ($UFS_RW_ALLOWED), not $p"
+    if [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+      # No slots: a bare partition name, never a slot's.
+      [[ $p != *_a && $p != *_b ]] \
+        || die "$file: UFS_RW names $p, but this phone has one of each partition: use the bare name"
+      [[ " $UFS_RW_ALLOWED " == *" $p "* ]] \
+        || die "$file: UFS_RW may hold only boot, dtbo and userdata on a single-slot phone, not $p"
+    else
+      [[ $p == *_b || $p == userdata ]] || die "$file: UFS_RW may hold only *_b partitions and userdata, not $p"
+      [[ " $UFS_RW_ALLOWED " == *" $p "* ]] \
+        || die "$file: UFS_RW may hold only slot B boot images ($UFS_RW_ALLOWED), not $p"
+    fi
     [[ $seen_rw != *" $p "* ]] || die "$file: UFS_RW names $p twice"
     seen_rw+="$p "
   done
@@ -179,7 +196,25 @@ load_device() {
     done
     [[ $DEV_PAGESIZE =~ ^(2048|4096|8192|16384)$ ]] || die "$file: PAGESIZE must be 2048, 4096, 8192 or 16384"
     [[ $DEV_BOOT_IMAGES == boot ]] || die "$file: android-v0 BOOT_IMAGES may hold only boot"
-    slot_b_allowed boot || die "$file: boot_b is not in UFS_RW"
+    image_on_allowlist boot || die "$file: boot_b is not in UFS_RW"
+  elif [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+    # Header v2 with the board DTB wrapped in a MediaTek dttable, loaded out
+    # of one `boot` partition (a phone with no slots, no separate dtbo).
+    for key in CODENAME SOC PACKAGE DTB BOOT_IMAGES UFS_RW INITRAMFS_INIT PANEL_SIZE \
+        CMDLINE OS_VERSION OS_PATCH_LEVEL; do
+      p="DEV_$key"
+      [[ -n ${!p:-} ]] || die "$file: $key is missing"
+    done
+    for key in PAGESIZE BASE KERNEL_OFFSET RAMDISK_OFFSET SECOND_OFFSET TAGS_OFFSET DTB_OFFSET; do
+      p="DEV_$key"
+      [[ ${!p:-} =~ ^(0x[0-9a-f]+|[0-9]+)$ ]] || die "$file: $key is missing or not a number"
+    done
+    [[ $DEV_PAGESIZE =~ ^(2048|4096|8192|16384)$ ]] || die "$file: PAGESIZE must be 2048, 4096, 8192 or 16384"
+    [[ $DEV_OS_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$file: OS_VERSION must be A.B.C"
+    [[ $DEV_OS_PATCH_LEVEL =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || die "$file: OS_PATCH_LEVEL must be YYYY-MM"
+    (( ${#DEV_CMDLINE} <= 511 )) || die "$file: CMDLINE is longer than 511 bytes"
+    [[ $DEV_BOOT_IMAGES == boot ]] || die "$file: android-v2-dttable BOOT_IMAGES may hold only boot"
+    image_on_allowlist boot || die "$file: boot is not in UFS_RW"
   elif [[ $DEV_BOOT_METHOD == qcom-abl ]]; then
     for key in CODENAME SOC PACKAGE DTB BOOT_IMAGES UFS_RW INITRAMFS_INIT PANEL_SIZE; do
       p="DEV_$key"
@@ -193,7 +228,7 @@ load_device() {
       seen+="$p "
     done
     [[ $seen == *" boot "* ]] || die "$file: BOOT_IMAGES must include boot"
-    slot_b_allowed boot || die "$file: boot_b is not in UFS_RW"
+    image_on_allowlist boot || die "$file: boot_b is not in UFS_RW"
   else
     for key in CODENAME SOC PACKAGE DTB DTBO_SOURCE DTBO_BOARD_ID DTBO_BOARD_REV VENDOR_CMDLINE \
         VENDOR_PAGESIZE OS_VERSION OS_PATCH_LEVEL BOOT_IMAGES UFS_RW INITRAMFS_INIT PANEL_SIZE; do
@@ -214,7 +249,9 @@ load_device() {
       [[ $labels != *" ${p%%:*} "* ]] || die "$file: SOC_COMPATIBLE names ${p%%:*} twice"
       labels+="${p%%:*} "
     done
-    for p in $DEV_BOOT_IMAGES; do slot_b_allowed "$p" || die "$file: ${p}_b is not in UFS_RW"; done
+    for p in $DEV_BOOT_IMAGES; do
+      image_on_allowlist "$p" || die "$file: $(image_partition "$p") is not in UFS_RW"
+    done
     # images builds one of two layouts from these names: a typo must not
     # quietly pick the other one.
     local seen=" "
@@ -287,8 +324,24 @@ check_avb_image_sizes() {
   done
 }
 
-# Is <image>_b on the device's storage-guard allowlist?
-slot_b_allowed() { [[ " $DEV_UFS_RW " == *" ${1}_b "* ]]; }
+# Is <image>'s partition on the device's storage-guard allowlist?
+image_on_allowlist() {
+  if [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+    [[ " $DEV_UFS_RW " == *" $1 "* ]]
+  else
+    [[ " $DEV_UFS_RW " == *" ${1}_b "* ]]
+  fi
+}
+
+# The partition name the phone's GPT has for <image>: <image>_b on an A/B
+# phone, the bare <image> on a single-slot one.
+image_partition() {
+  if [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+    printf '%s' "$1"
+  else
+    printf '%s_b' "$1"
+  fi
+}
 
 # Does the device have this boot image? gs101 phones have no init_boot or
 # vendor_kernel_boot.
@@ -658,12 +711,19 @@ initramfs_config() {
     : > "$etc/omamobile-bringup-probe"
   fi
   # The storage guard's allowlist. Without this file the init leaves every
-  # partition read-only.
+  # partition read-only. One of two markers says how it is spelled:
+  #  - A/B phones: the list is in slot form (X_b), and "running" says the init
+  #    maps it to the slot the phone runs from (docs/ACTIVE-SLOT-PLAN.md §4).
+  #    A format-2 bundle is refused without it.
+  #  - android-v2-dttable: the list is the bare names, and the single-slot
+  #    marker says the phone has no slots at all, so the init accepts them.
   printf '%s\n' "${rw[*]}" > "$etc/omamobile-ufs-rw"
-  # The list is in slot form (X_b); this marker says the init maps it to the
-  # slot the phone runs from (docs/ACTIVE-SLOT-PLAN.md §4). A format-2
-  # bundle is refused without it.
-  printf '%s\n' running > "$etc/omamobile-ufs-rw-slot"
+  if [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+    : > "$etc/omamobile-ufs-rw-single"
+  else
+    printf '%s\n' running > "$etc/omamobile-ufs-rw-slot"
+  fi
+
   if [[ -n ${DEV_UFS_RW_LUNS:-} ]]; then
     printf '%s\n' "$DEV_UFS_RW_LUNS" > "$etc/omamobile-ufs-rw-luns"
   fi
@@ -978,7 +1038,9 @@ cmd_images() {
     [[ $(cat "$KERNEL_OUT/initramfs.release" 2>/dev/null) == "$(cat "$KERNEL_OUT/include/config/kernel.release")" ]] ||
       die "the initramfs modules are not from this kernel build: omamobile modules && omamobile initramfs"
   fi
-  if [[ $DEV_BOOT_METHOD != qcom-abl ]]; then
+  # The v2/dttable packer brings its own implementation (and uses the AOSP
+  # scripts when they are there); every other method needs mkbootimg.py.
+  if [[ $DEV_BOOT_METHOD != qcom-abl && $DEV_BOOT_METHOD != android-v2-dttable ]]; then
     [[ -f $tools/mkbootimg.py ]] ||
       die "no mkbootimg.py in $tools: run tools/fetch-toolchain, or set SRC_DIR to an Android checkout (or MKBOOTIMG_DIR)"
   fi
@@ -1028,6 +1090,38 @@ cmd_images() {
       --output "$img/boot.img" || die "mkbootimg failed"
     rm -f "$img/Image.gz"
     printf '%s\n' "$DEV_CODENAME" > "$img/DEVICE"
+    ls -lh "$img"/*.img
+    sha256sum "$img/boot.img"
+    return 0
+  fi
+
+  if [[ $DEV_BOOT_METHOD == android-v2-dttable ]]; then
+    # Header v2 (page $DEV_PAGESIZE) with the board DTB wrapped in a MediaTek
+    # dttable in the header's dtb field, and the shared initramfs as the
+    # ramdisk. device/<codename>/pack-boot.sh owns the layout, the embedded
+    # verifier (it re-reads what it wrote) and the dttable wrapper; it gzips
+    # the raw Image the way stock's boot image carries it, and refuses an
+    # image larger than the boot partition.
+    local packer="$ROOT/device/$DEVICE/pack-boot.sh"
+    [[ -f $packer ]] || die "android-v2-dttable needs $packer"
+    [[ -x $packer ]] || die "$packer is not executable"
+    say "Boot image (header v2, dttable in the dtb field): $DEV_DTB"
+    "$packer" -k "$boot/Image" -d "$dtb" -r "$KERNEL_OUT/initramfs.cpio.lz4" -o "$img" ||
+      die "device/$DEVICE/pack-boot.sh could not pack boot.img"
+    [[ -f "$img/boot.img" ]] || die "device/$DEVICE/pack-boot.sh wrote no boot.img"
+    printf '%s\n' "$DEV_CODENAME" > "$img/DEVICE"
+    # What packed these bytes (tools/make-bundle copies it into MANIFEST)
+    {
+      cat "$KERNEL_OUT/toolchain.txt" 2>/dev/null ||
+        echo "clang: not recorded (the kernel build predates toolchain.txt)"
+      echo "pack-boot.sh: sha256 $(sha256sum < "$packer" | cut -d' ' -f1)"
+      if [[ -f $MKDTBOIMG ]]; then
+        echo "mkdtboimg.py: sha256 $(sha256sum < "$MKDTBOIMG" | cut -d' ' -f1)"
+      fi
+      if [[ -f $tools/mkbootimg.py ]]; then
+        echo "mkbootimg.py: sha256 $(sha256sum < "$tools/mkbootimg.py" | cut -d' ' -f1)"
+      fi
+    } > "$img/TOOLCHAIN"
     ls -lh "$img"/*.img
     sha256sum "$img/boot.img"
     return 0
@@ -1383,7 +1477,7 @@ cmd_fastboot() {
 }
 
 cmd_flash() {
-  local img="$KERNEL_OUT/images" p from_a=0
+  local img="$KERNEL_OUT/images" p from_a=0 single=0
   case ${1:-} in
     "") ;;
     --from-slot-a) from_a=1 ;;
@@ -1401,11 +1495,18 @@ cmd_flash() {
     die "flash refuses BOOT_METHOD=android-v0 (RAM-only: fastboot boot \$KERNEL_OUT/images/boot.img)"
   [[ $DEV_BOOT_METHOD != qcom-abl ]] ||
     die "flash refuses BOOT_METHOD=qcom-abl (no in-tree day-2 update path yet; see device/$DEVICE/BRINGUP-M1.md)"
+  [[ $DEV_BOOT_METHOD != android-v2-dttable ]] || single=1
   images_for_device "$img"
   check_avb_image_sizes "$img"
   in_fastboot || die "phone not in fastboot (try: omamobile fastboot)"
   local serial cur
   serial=$(fastboot_serial) || exit 1
+  if ((single)); then
+    # One boot partition and no slots: nothing to switch, and no other slot to
+    # fall back to. --from-slot-a belongs to an A/B phone.
+    ((!from_a)) || die "--from-slot-a is for an A/B phone; this device has no slots"
+    say "Single-slot phone: writing $DEV_BOOT_IMAGES by the bare partition names"
+  else
   # Read-only: a release installed on the slot it ran from runs from slot A
   # (docs/ACTIVE-SLOT-PLAN.md §2), and this writes slot B and makes it
   # active, which is development only. Fastboot can't tell that release
@@ -1429,23 +1530,26 @@ WARN
   elif ((from_a)); then
     say "--from-slot-a given, but the phone reads current-slot ${cur:-unknown}: flashing as usual"
   fi
+  fi
   # Every image and allowlist entry first: never start writing slot B and
   # find out halfway that a later image is missing.
   for p in $DEV_BOOT_IMAGES; do
-    slot_b_allowed "$p" || die "${p}_b is not on device/$DEVICE's storage-guard allowlist; refusing"
+    image_on_allowlist "$p" ||
+      die "$(image_partition "$p") is not on device/$DEVICE's storage-guard allowlist; refusing"
     [[ -f "$img/$p.img" ]] || die "missing $img/$p.img (run: omamobile images)"
   done
-  local out rc
+  local out rc pn
   for p in $DEV_BOOT_IMAGES; do
+    pn=$(image_partition "$p")
     rc=0
-    out=$(timeout 60 fastboot -s "$serial" flash "${p}_b" "$img/$p.img" 2>&1) || rc=$?
+    out=$(timeout 60 fastboot -s "$serial" flash "$pn" "$img/$p.img" 2>&1) || rc=$?
     echo "$out" | grep -E 'OKAY|FAIL' | tail -1 | sed "s/^/$p: /" || true
-    # Stop before activating or rebooting into a half-written slot B
-    ((rc == 0)) || die "flashing ${p}_b failed (exit $rc): slot B is incomplete, flash again before rebooting"
+    # Stop before rebooting into a half-written boot image
+    ((rc == 0)) || die "flashing $pn failed (exit $rc): the boot partition is incomplete, flash the image again before rebooting (device/$DEVICE/NOTES.md has the way back)"
   done
-  timeout 20 fastboot -s "$serial" --set-active=b >/dev/null 2>&1
+  ((single)) || timeout 20 fastboot -s "$serial" --set-active=b >/dev/null 2>&1
   timeout 20 fastboot -s "$serial" reboot >/dev/null 2>&1
-  say "Booting slot B; waiting for SSH"
+  ((single)) && say "Booting the new boot.img; waiting for SSH" || say "Booting slot B; waiting for SSH"
   local i
   for i in $(seq 1 45); do
     "$ROOT/tools/phone-ssh" 'uname -v; cut -d" " -f1 /proc/uptime' 2>/dev/null && return 0
@@ -1455,7 +1559,7 @@ WARN
 }
 
 cmd_push() {
-  local img="$KERNEL_OUT/images" ssh="$ROOT/tools/phone-ssh" p dev want got rel
+  local img="$KERNEL_OUT/images" ssh="$ROOT/tools/phone-ssh" p pn dev want got rel single=0
   load_device
   [[ $DEV_BOOT_METHOD != ram-only ]] || die "push refuses BOOT_METHOD=ram-only (no persistent install path)"
   # Same class of refusal as flash: boot_b is on sde here, and there is no
@@ -1465,6 +1569,7 @@ cmd_push() {
     die "push refuses BOOT_METHOD=android-v0 (RAM-only: fastboot boot \$KERNEL_OUT/images/boot.img)"
   [[ $DEV_BOOT_METHOD != qcom-abl ]] ||
     die "push refuses BOOT_METHOD=qcom-abl (no in-tree day-2 update path yet; see device/$DEVICE/BRINGUP-M1.md)"
+  [[ $DEV_BOOT_METHOD != android-v2-dttable ]] || single=1
   images_for_device "$img"
   check_avb_image_sizes "$img"
   "$ssh" true || die "phone not reachable at 172.16.42.1"
@@ -1475,8 +1580,15 @@ cmd_push() {
   local slots
   slots=$("$ssh" "cat /proc/bootconfig /proc/cmdline 2>/dev/null | grep -oE 'androidboot[.]slot_suffix( = \"|=)_[ab]'; true") \
     || die "cannot read the phone's boot slot; refusing to write"
-  [[ $slots != *_a* ]] || die "this phone runs a release from slot A; push writes slot B, development only"
-  [[ $slots == *_b* ]] || die "the phone names no boot slot (androidboot.slot_suffix in /proc/bootconfig or /proc/cmdline); push writes slot B only to a phone running from it"
+  if ((single)); then
+    # A single-slot phone names no slot. A boot that names one is not this
+    # descriptor's phone; writing it would write a slot we do not own.
+    [[ -z $slots ]] ||
+      die "this phone's boot names a slot ($slots), but device/$DEVICE's descriptor says it has none; refusing to write"
+  else
+    [[ $slots != *_a* ]] || die "this phone runs a release from slot A; push writes slot B, development only"
+    [[ $slots == *_b* ]] || die "the phone names no boot slot (androidboot.slot_suffix in /proc/bootconfig or /proc/cmdline); push writes slot B only to a phone running from it"
+  fi
   # Refuse before any write. A phone whose initramfs has no reboot-to would
   # otherwise take the images, swallow the reboot, and report success while
   # the old kernel is still running.
@@ -1516,33 +1628,34 @@ cmd_push() {
   # (load_device checked those are sdb..sdz)
   for l in sda ${DEV_UFS_RW_LUNS:-}; do globs+=" /sys/block/$l/$l*"; done
   for p in $DEV_BOOT_IMAGES; do
-    slot_b_allowed "$p" || die "${p}_b is not on device/$DEVICE's storage-guard allowlist; refusing"
+    pn=$(image_partition "$p")
+    image_on_allowlist "$p" || die "$pn is not on device/$DEVICE's storage-guard allowlist; refusing"
     [[ -f "$img/$p.img" ]] || die "missing $img/$p.img (run: omamobile images)"
     # Find the partition by GPT name; the init guard leaves only these writable
-    sys=$("$ssh" "for s in$globs; do grep -qx 'PARTNAME=${p}_b' \$s/uevent && echo \$s; done; true")
-    [[ -n "$sys" ]] || die "${p}_b not found on the phone (looked on:$globs)"
-    [[ $sys != *$'\n'* ]] || die "${p}_b is on more than one partition (${sys//$'\n'/, }); refusing"
-    [[ $sys =~ ^/sys/block/(sd[a-z])/(sd[a-z])[0-9]+$ && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] || die "unexpected partition path for ${p}_b: $sys"
+    sys=$("$ssh" "for s in$globs; do grep -qx 'PARTNAME=$pn' \$s/uevent && echo \$s; done; true")
+    [[ -n "$sys" ]] || die "$pn not found on the phone (looked on:$globs)"
+    [[ $sys != *$'\n'* ]] || die "$pn is on more than one partition (${sys//$'\n'/, }); refusing"
+    [[ $sys =~ ^/sys/block/(sd[a-z])/(sd[a-z])[0-9]+$ && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] || die "unexpected partition path for $pn: $sys"
     dev=/dev/${sys##*/}
-    [[ "$("$ssh" "cat $sys/ro")" == 0 ]] || die "$dev (${p}_b) is read-only; refusing"
+    [[ "$("$ssh" "cat $sys/ro")" == 0 ]] || die "$dev ($pn) is read-only; refusing"
     # sysfs counts 512-byte sectors, whatever the device's block size
     sectors=$("$ssh" "cat $sys/size")
-    [[ $sectors =~ ^[0-9]{1,15}$ ]] || die "cannot read the size of $dev (${p}_b)"
+    [[ $sectors =~ ^[0-9]{1,15}$ ]] || die "cannot read the size of $dev ($pn)"
     bytes=$((sectors * 512))
-    (($(stat -c %s "$img/$p.img") <= bytes)) || die "$p.img is larger than ${p}_b ($dev, $bytes bytes); refusing"
+    (($(stat -c %s "$img/$p.img") <= bytes)) || die "$p.img is larger than $pn ($dev, $bytes bytes); refusing"
     avb=""
     for e in ${DEV_AVB_FOOTERS:-}; do [[ ${e%%:*} != "$p" ]] || avb=$((${e#*:})); done
     [[ -z $avb ]] || ((avb == bytes)) \
-      || die "AVB_FOOTERS pads $p to $avb bytes, but ${p}_b ($dev) is $bytes: its footer would not be at the end of the partition; refusing"
+      || die "AVB_FOOTERS pads $p to $avb bytes, but $pn ($dev) is $bytes: its footer would not be at the end of the partition; refusing"
     devs[$p]=$dev
   done
   for p in $DEV_BOOT_IMAGES; do
-    dev=${devs[$p]}
+    dev=${devs[$p]} pn=$(image_partition "$p")
     "$ssh" "dd of=$dev bs=1M conv=fsync 2>/dev/null" < "$img/$p.img"
     want=$(sha256sum < "$img/$p.img" | cut -d' ' -f1)
     got=$("$ssh" "head -c $(stat -c %s "$img/$p.img") $dev | sha256sum" | cut -d' ' -f1)
-    [[ "$want" == "$got" ]] || die "verify failed for ${p}_b ($dev)"
-    say "${p}_b ($dev) written and verified"
+    [[ "$want" == "$got" ]] || die "verify failed for $pn ($dev)"
+    say "$pn ($dev) written and verified"
   done
   say "Rebooting into the new images"
   "$ssh" 'sync; (sleep 1; PATH=/usr/local/bin:$PATH reboot-to omamobile) >/dev/null 2>&1 &' || true

@@ -67,6 +67,12 @@ ufs_ro_log() { echo "omamobile: ufs-ro: $*" > /dev/kmsg; }
 # every boot partition stays read-only and userdata alone is writable.
 # bin/omamobile initramfs packs /etc/omamobile-ufs-rw-slot ("running") to
 # say this init maps the list so; any other content in it closes the guard.
+# A phone with no slots at all (BOOT_METHOD=android-v2-dttable) is packed
+# differently: the list holds the bare names (boot, dtbo, userdata) and
+# /etc/omamobile-ufs-rw-single says so, with no slot marker beside it. Only
+# then are bare names accepted, and a slot name in the list closes the
+# guard. Both markers together are an error, and every partition stays
+# read-only.
 UFS_RW=""
 UFS_RW_LUNS=""
 # Is $1 a disk that holds allowlisted partitions? sda always.
@@ -119,9 +125,25 @@ ufs_rw_load() {
     ufs_ro_log "empty allowlist in /etc/omamobile-ufs-rw: every partition read-only"
     return 0
   fi
+  single=""
+  [ -e /etc/omamobile-ufs-rw-single ] && single=1
+  if [ -n "$single" ] && [ -e /etc/omamobile-ufs-rw-slot ]; then
+    ufs_ro_log "both guard markers are packed (/etc/omamobile-ufs-rw-single and -ufs-rw-slot): every partition read-only"
+    return 0
+  fi
   for p in "$@"; do
     case "$p" in
-      boot_b|init_boot_b|vendor_boot_b|vendor_kernel_boot_b|dtbo_b|userdata) ;;
+      userdata) ;;
+      boot|dtbo)
+        if [ -z "$single" ]; then
+          ufs_ro_log "allowlist names $p, which is never writable: every partition read-only"
+          return 0
+        fi ;;
+      boot_b|init_boot_b|vendor_boot_b|vendor_kernel_boot_b|dtbo_b)
+        if [ -n "$single" ]; then
+          ufs_ro_log "allowlist names $p, but this image is for a phone without slots: every partition read-only"
+          return 0
+        fi ;;
       *)
         ufs_ro_log "allowlist names $p, which is never writable: every partition read-only"
         return 0 ;;
@@ -131,19 +153,25 @@ ufs_rw_load() {
     ufs_ro_log "malformed slot marker in /etc/omamobile-ufs-rw-slot: every partition read-only"
     return 0
   fi
-  # Slot form to the running slot: X_b is X of the slot this boot runs from
+  # Slot form to the running slot: X_b is X of the slot this boot runs from.
+  # A single-slot phone has no slots to map: its names are already the phone's.
   slot=$(ufs_slot_suffix)
   mapped=""
-  for p in "$@"; do
-    case "$p" in
-      *_b) [ -z "$slot" ] || mapped="$mapped ${p%_b}$slot" ;;
-      *) mapped="$mapped $p" ;;
-    esac
-  done
-  if [ -n "$slot" ]; then
-    ufs_ro_log "running from slot ${slot#_}: its boot images are the allowlisted ones, the other slot stays read-only"
+  if [ -n "$single" ]; then
+    mapped="$*"
+    ufs_ro_log "single-slot phone: its boot images are the allowlisted ones (bare names), every other partition read-only"
   else
-    ufs_ro_log "no slot suffix in /proc/bootconfig or /proc/cmdline: every boot partition read-only, userdata writable"
+    for p in "$@"; do
+      case "$p" in
+        *_b) [ -z "$slot" ] || mapped="$mapped ${p%_b}$slot" ;;
+        *) mapped="$mapped $p" ;;
+      esac
+    done
+    if [ -n "$slot" ]; then
+      ufs_ro_log "running from slot ${slot#_}: its boot images are the allowlisted ones, the other slot stays read-only"
+    else
+      ufs_ro_log "no slot suffix in /proc/bootconfig or /proc/cmdline: every boot partition read-only, userdata writable"
+    fi
   fi
   # shellcheck disable=SC2086 # split into names on purpose
   set -- $mapped
