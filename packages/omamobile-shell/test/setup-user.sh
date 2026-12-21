@@ -60,9 +60,11 @@ printf '[Desktop Entry]\nType=Application\nName=Papers\nExec=papers\n' >"$A/org.
 for b in gs201-cheetah:gs201 zumapro-tegu:zumapro; do
   mkdir -p "$t/dt-${b%%:*}"; printf 'google,%s\0google,%s\0' "${b%%:*}" "${b#*:}" >"$t/dt-${b%%:*}/compatible"
 done
+mkdir -p "$t/dt-unihertz-titanslim"
+printf 'unihertz,titanslim\0mediatek,mt6771\0' >"$t/dt-unihertz-titanslim/compatible"
 # The panel's modes, from a fake /sys/class/drm: the 7 Pro's by default, the
-# 9a's, a 1080x2400 panel, and none at all
-for p in 1440x3120 1080x2424 1080x2400; do
+# 9a's, a 1080x2400 panel, the Titan Slim's 768x1280, and none at all
+for p in 1440x3120 1080x2424 1080x2400 768x1280; do
   mkdir -p "$t/drm-$p/card2-DSI-1" "$t/drm-$p/card2-DP-1"
   printf '%s\n%s\n' "$p" "${p%x*}x$((${p#*x} / 2))" >"$t/drm-$p/card2-DSI-1/modes"
   echo 3840x2160 >"$t/drm-$p/card2-DP-1/modes"   # an external display isn't the panel
@@ -350,6 +352,22 @@ grep -cx 'local omarchy_monitor_scale = 8 / 3' "$h9/.config/hypr/monitors.lua" >
 grep -cx 'local omarchy_gdk_scale = 2' "$h9/.config/hypr/monitors.lua" >/dev/null || fail "the 9a's GDK_SCALE step is skipped"
 grep -cx -- --force-device-scale-factor=0.70 "$h9/.config/grok-bot-flags.conf" >/dev/null || fail "Grok Bot's factor on the 9a (405 px) is 0.70"
 pass "the Pixel 9a's scale: 8 / 3, GDK_SCALE left at 2, Grok Bot at 0.70"
+
+# The Titan Slim: 768x1280 at 1.6 is 480x800 logical, GDK_SCALE stays
+# Omarchy's 2 (the nearest integer), and its physical keyboard means no
+# on-screen keyboard autostart line.
+ht=$t/titanslim; mkdir -p "$ht/.config/hypr" "$ht/.config/omarchy/extensions"
+cp "$H/.config/hypr/looknfeel.lua" "$ht/.config/hypr/"
+printf -- '-- autostart\n' >"$ht/.config/hypr/autostart.lua"
+printf 'local omarchy_gdk_scale = 2\nlocal omarchy_monitor_scale = "auto"\n' >"$ht/.config/hypr/monitors.lua"
+RUN_HOME=$ht RUN_DT=$t/dt-unihertz-titanslim RUN_DRM=$t/drm-768x1280 run
+grep -cx 'local omarchy_monitor_scale = 1.6' "$ht/.config/hypr/monitors.lua" >/dev/null || fail "the Titan Slim's monitor scale is 1.6"
+grep -cx 'local omarchy_gdk_scale = 2' "$ht/.config/hypr/monitors.lua" >/dev/null || fail "the Titan Slim's GDK_SCALE stays 2"
+if grep -c 'launch_on_start.*\(squeekboard\|omamobile-osk\)' "$ht/.config/hypr/autostart.lua" >/dev/null; then
+  fail "the Titan Slim has no on-screen keyboard autostart line"
+fi
+[[ -e $ht/.local/state/omarchy/done/omamobile-osk ]] || fail "the Titan Slim's on-screen keyboard step is marked done"
+pass "the Titan Slim's scale: 1.6 (480x800), GDK_SCALE 2, no on-screen keyboard autostart"
 
 # Grok Bot's factor follows the panel: 0.62 for a 1080 px panel at scale 3
 # (360 px); no geometry defers only scale, keeping Chromium's other defaults
