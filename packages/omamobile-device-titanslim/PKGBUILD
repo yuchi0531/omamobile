@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# Minimal Omamobile device package for the Unihertz Titan Slim (MT6771).
+# The board is in bring-up; this package only provides what the rootfs builder
+# requires: the [omamobile] mirror list. bringup/ holds hand-install helpers
+# (logind power key, SDDM autologin, resize2fs notes) that package() does not
+# install, so a release install's firstboot owns the user and autologin.
+pkgname=omamobile-device-titanslim
+pkgver=$(cat "${startdir:-.}/version")
+pkgrel=1
+pkgdesc="Omamobile support for the Unihertz Titan Slim (MediaTek MT6771)"
+arch=(aarch64)
+url="https://github.com/omamobile/omamobile"
+license=(MIT)
+depends=(bash systemd util-linux omamobile-keyring kmod)
+backup=(etc/pacman.d/omamobile-mirrorlist)
+
+build() {
+  :
+}
+
+check() {
+  :
+}
+
+package() {
+  install -Dm644 "${startdir:-.}/etc/omamobile-mirrorlist" \
+    "$pkgdir/etc/pacman.d/omamobile-mirrorlist"
+  install -Dm644 "${startdir:-.}/version" \
+    "$pkgdir/usr/share/omamobile/device-titanslim/version"
+  install -Dm644 "${startdir:-.}/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
